@@ -1238,26 +1238,247 @@ pub fn strip_html_and_trim(input: &str) -> String {
     parts.join(" ")
 }
 
-/// Configures GNOME Shell's built-in notification banner popup (`org.gnome.desktop.notifications show-banners`)
-/// so that when Arwiland handles notifications inside the Dynamic Island Notch, GNOME doesn't draw a duplicate popup on top.
-#[allow(dead_code)]
-pub fn set_system_notification_banners_hidden(hide_banners: bool) {
-    #[cfg(target_os = "linux")]
-    {
-        let val = if hide_banners { "false" } else { "true" };
-        thread::spawn(move || {
-            let _ = Command::new("gsettings")
-                .args([
-                    "set",
-                    "org.gnome.desktop.notifications",
-                    "show-banners",
-                    val,
-                ])
-                .status();
-        });
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxBannerBackend {
+    Gnome,
+    Cinnamon,
+    Mate,
+    Xfce,
+    Kde,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_banner_backend() -> LinuxBannerBackend {
+    let mut combined = String::new();
+    for key in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(v) = std::env::var(key) {
+            combined.push(' ');
+            combined.push_str(&v.to_ascii_lowercase());
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = hide_banners;
+    if combined.contains("cinnamon") {
+        LinuxBannerBackend::Cinnamon
+    } else if combined.contains("mate") {
+        LinuxBannerBackend::Mate
+    } else if combined.contains("xfce") {
+        LinuxBannerBackend::Xfce
+    } else if combined.contains("kde") || combined.contains("plasma") {
+        LinuxBannerBackend::Kde
+    } else if combined.contains("gnome") || combined.contains("ubuntu") || combined.contains("pop") {
+        LinuxBannerBackend::Gnome
+    } else {
+        // Fallback: probe whether GNOME gsettings notification schema is present
+        let has_gnome_schema = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.notifications", "show-banners"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_gnome_schema {
+            LinuxBannerBackend::Gnome
+        } else {
+            LinuxBannerBackend::Unknown
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_gsettings_bool(schema: &str, key: &str) -> Option<bool> {
+    let out = Command::new("gsettings")
+        .args(["get", schema, key])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    match s.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_gsettings_bool(schema: &str, key: &str, value: bool) {
+    let val = if value { "true" } else { "false" };
+    let _ = Command::new("gsettings")
+        .args(["set", schema, key, val])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Manages OS system notification banner suppression so incoming notifications appear
+/// exclusively inside Arwiland's Dynamic Island without duplicate OS popups.
+/// Automatically restores OS notification banners when dropped (clean exit) or disabled.
+pub struct SystemBannerSuppressor {
+    #[cfg(target_os = "linux")]
+    backend: LinuxBannerBackend,
+    #[cfg(target_os = "linux")]
+    currently_hidden: bool,
+    #[cfg(target_os = "linux")]
+    restore_on_exit: bool,
+    #[cfg(target_os = "linux")]
+    kde_inhibit: Option<(zbus::blocking::Connection, u32)>,
+}
+
+impl SystemBannerSuppressor {
+    pub fn new(hide_initially: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let backend = detect_linux_banner_backend();
+            let originally_visible = match backend {
+                LinuxBannerBackend::Gnome => {
+                    read_gsettings_bool("org.gnome.desktop.notifications", "show-banners")
+                        .unwrap_or(true)
+                }
+                LinuxBannerBackend::Cinnamon => {
+                    read_gsettings_bool("org.cinnamon.desktop.notifications", "display-notifications")
+                        .unwrap_or(true)
+                }
+                LinuxBannerBackend::Mate => {
+                    read_gsettings_bool("org.mate.NotificationDaemon", "do-not-disturb")
+                        .map(|dnd| !dnd)
+                        .unwrap_or(true)
+                }
+                LinuxBannerBackend::Xfce => {
+                    let out = Command::new("xfconf-query")
+                        .args(["-c", "xfce4-notifyd", "-p", "/do-not-disturb"])
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok();
+                    out.filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim() != "true")
+                        .unwrap_or(true)
+                }
+                LinuxBannerBackend::Kde => true,
+                LinuxBannerBackend::Unknown => false,
+            };
+
+            let mut sup = Self {
+                backend,
+                currently_hidden: false,
+                restore_on_exit: originally_visible,
+                kde_inhibit: None,
+            };
+            if hide_initially {
+                sup.set_hidden(true);
+            }
+            sup
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = hide_initially;
+            Self {}
+        }
+    }
+
+    pub fn set_hidden(&mut self, hide_banners: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.currently_hidden == hide_banners && (hide_banners || self.kde_inhibit.is_none()) {
+                return;
+            }
+            self.currently_hidden = hide_banners;
+            match self.backend {
+                LinuxBannerBackend::Gnome => {
+                    write_gsettings_bool(
+                        "org.gnome.desktop.notifications",
+                        "show-banners",
+                        !hide_banners,
+                    );
+                }
+                LinuxBannerBackend::Cinnamon => {
+                    write_gsettings_bool(
+                        "org.cinnamon.desktop.notifications",
+                        "display-notifications",
+                        !hide_banners,
+                    );
+                }
+                LinuxBannerBackend::Mate => {
+                    write_gsettings_bool(
+                        "org.mate.NotificationDaemon",
+                        "do-not-disturb",
+                        hide_banners,
+                    );
+                }
+                LinuxBannerBackend::Xfce => {
+                    let val = if hide_banners { "true" } else { "false" };
+                    let _ = Command::new("xfconf-query")
+                        .args([
+                            "-c",
+                            "xfce4-notifyd",
+                            "-p",
+                            "/do-not-disturb",
+                            "-n",
+                            "-t",
+                            "bool",
+                            "-s",
+                            val,
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                LinuxBannerBackend::Kde => {
+                    if hide_banners {
+                        if self.kde_inhibit.is_none() {
+                            if let Ok(conn) = zbus::blocking::Connection::session() {
+                                let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+                                    std::collections::HashMap::new();
+                                if let Ok(reply) = conn.call_method(
+                                    Some("org.freedesktop.Notifications"),
+                                    "/org/freedesktop/Notifications",
+                                    Some("org.freedesktop.Notifications"),
+                                    "Inhibit",
+                                    &("Arwiland", "Notifications focused in Arwiland", hints),
+                                ) {
+                                    if let Ok(cookie) = reply.body().deserialize::<u32>() {
+                                        self.kde_inhibit = Some((conn, cookie));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some((conn, cookie)) = self.kde_inhibit.take() {
+                        let _ = conn.call_method(
+                            Some("org.freedesktop.Notifications"),
+                            "/org/freedesktop/Notifications",
+                            Some("org.freedesktop.Notifications"),
+                            "UnInhibit",
+                            &(cookie,),
+                        );
+                    }
+                }
+                LinuxBannerBackend::Unknown => {}
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = hide_banners;
+        }
+    }
+}
+
+impl Drop for SystemBannerSuppressor {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.currently_hidden && self.restore_on_exit {
+                self.set_hidden(false);
+            } else if let Some((conn, cookie)) = self.kde_inhibit.take() {
+                let _ = conn.call_method(
+                    Some("org.freedesktop.Notifications"),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "UnInhibit",
+                    &(cookie,),
+                );
+            }
+        }
     }
 }

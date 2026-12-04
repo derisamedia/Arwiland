@@ -8,6 +8,7 @@ mod prayer;
 mod runtime;
 mod state;
 mod sysinfo;
+mod ui_classic;
 mod ui_renderer;
 #[cfg(target_os = "windows")]
 mod win32_window;
@@ -27,18 +28,18 @@ use tiny_skia::Pixmap;
 use album_art::AlbumArtManager;
 use lyrics::{cycle_lyric_provider, LyricsManager};
 use mpris::{seek_media_to, send_mpris_command};
-use notifications::NotificationHub;
+use notifications::{NotificationHub, SystemBannerSuppressor};
 use prayer::{
     calculate_prayer_schedule_for_region, resolve_region_from_state, search_regions_local,
     search_regions_online, PrayerRegion, INDONESIAN_CITIES,
 };
 use runtime::{
-    spawn_background_monitor, ActiveTab, InputField, RuntimeContext, CANVAS_HEIGHT, CANVAS_WIDTH,
-    COMPACT_H, EXPANDED_W, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
+    spawn_background_monitor, wake_background_monitor, ActiveTab, InputField, RuntimeContext,
+    CANVAS_HEIGHT, CANVAS_WIDTH, COMPACT_H, EXPANDED_W, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
 };
 use state::{
-    format_file_size, resolve_accent_palette, set_autostart_enabled, ShelfFile, TodoItem,
-    ACCENT_PRESETS,
+    format_compact_idle_summary, format_file_size, is_english, prayer_display_name,
+    resolve_accent_palette, set_autostart_enabled, ShelfFile, TodoItem, ACCENT_PRESETS,
 };
 use sysinfo::{get_live_volume_fast, set_system_volume, toggle_system_mute};
 use ui_renderer::{render_island, FontEngine, UiAction, UiHitMap};
@@ -140,10 +141,13 @@ fn apply_prayer_region(ctx: &mut RuntimeContext, reg: PrayerRegion) {
         ctx.prayer_selected_idx = 0;
     }
 
+    let en = is_english(&ctx.app_state.language);
     ctx.prayer_schedule = calculate_prayer_schedule_for_region(&reg);
-    ctx.next_prayer_summary = format!(
-        "{} {}",
-        ctx.prayer_schedule.next_prayer_name, ctx.prayer_schedule.next_prayer_time
+    ctx.next_prayer_summary = format_compact_idle_summary(
+        ctx.app_state.prayer_enabled,
+        &ctx.prayer_schedule.next_prayer_name,
+        &ctx.prayer_schedule.next_prayer_time,
+        en,
     );
 }
 
@@ -181,14 +185,23 @@ fn submit_prayer_search(
     if q.is_empty() {
         return;
     }
+    let en = is_english(&ctx.app_state.language);
     let local = search_regions_local(&q);
     if let Some(first) = local.into_iter().next() {
-        ctx.prayer_search_status = format!("Dipilih: {}", first.name);
+        ctx.prayer_search_status = if en {
+            format!("Selected: {}", first.name)
+        } else {
+            format!("Dipilih: {}", first.name)
+        };
         ctx.prayer_search_draft.clear();
         apply_prayer_region(ctx, first);
         return;
     }
-    ctx.prayer_search_status = format!("Mencari '{}'...", q);
+    ctx.prayer_search_status = if en {
+        format!("Searching '{}'...", q)
+    } else {
+        format!("Mencari '{}'...", q)
+    };
     let slot = pending_prayer_result.clone();
     thread::spawn(move || {
         let online = search_regions_online(&q);
@@ -200,6 +213,18 @@ fn submit_prayer_search(
 
 fn main() {
     install_signal_handlers();
+
+    #[cfg(target_os = "windows")]
+    let _single_instance_guard = match win32_window::acquire_single_instance() {
+        Some(g) => g,
+        None => return,
+    };
+
+    #[cfg(target_os = "linux")]
+    let _single_instance_guard = match x11_window::acquire_single_instance() {
+        Some(g) => g,
+        None => return,
+    };
 
     let initial_state = state::AppState::load();
     let init_is_bottom = initial_state.island_position == "bottom";
@@ -260,6 +285,9 @@ fn main() {
     let lyrics_mgr = LyricsManager::new();
     let art_mgr = AlbumArtManager::new();
     let notif_hub = NotificationHub::new(ctx.app_state.notifications.clone());
+    let mut banner_suppressor = SystemBannerSuppressor::new(
+        ctx.app_state.notif_enabled && ctx.app_state.suppress_system_banners,
+    );
 
     let pending_picked_files: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     let pending_prayer_result: Arc<Mutex<Option<(String, Vec<PrayerRegion>)>>> =
@@ -268,17 +296,19 @@ fn main() {
     let mut hitmap = UiHitMap::default();
     let mut events: Vec<WindowEvent> = Vec::with_capacity(32);
 
-    let monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+    let mut monitor_hz = win.refresh_rate_hz().clamp(60, 120);
     let startup_at = Instant::now();
     #[cfg(target_os = "windows")]
     let mut post_init_trimmed = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "windows")]
+    let mut win_health_tick: u8 = 0;
     let mut startup_resync_stage: u8 = 0;
     let mut last_tick = Instant::now();
     let mut last_sec_tick = Instant::now();
     let mut last_present_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
+    let mut last_present_failed = false;
     let mut hover_expand_at: Option<Instant> = None;
     let mut leave_collapse_at: Option<Instant> = None;
     let mut sample_notif_idx: usize = 0;
@@ -298,18 +328,32 @@ fn main() {
             win32_window::trim_working_set();
         }
 
-        // On Linux (especially GNOME Wayland/XWayland autostart), re-sync monitor geometry,
-        // map_window, StackMode::ABOVE and repaint after the desktop shell finishes initializing.
-        #[cfg(target_os = "linux")]
-        if startup_resync_stage < 3 {
+        // Re-sync monitor geometry, show/map window, restore topmost Z-order, and repaint
+        // after the desktop shell (Windows Explorer/DWM or GNOME Wayland/XWayland) finishes startup.
+        if startup_resync_stage < 4 {
             let next_ms = match startup_resync_stage {
-                0 => 1500,
+                0 => 2000,
                 1 => 4500,
-                _ => 9000,
+                2 => 8500,
+                _ => 15000,
             };
             if startup_at.elapsed() >= Duration::from_millis(next_ms) {
+                let stage = startup_resync_stage;
                 startup_resync_stage += 1;
-                win.sync_monitor_and_raise();
+                #[cfg(target_os = "linux")]
+                {
+                    if win.is_autostart() && (stage == 0 || stage == 2) {
+                        win.remap_and_raise();
+                    } else {
+                        win.sync_monitor_and_raise();
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = stage;
+                    win.sync_monitor_and_raise();
+                }
+                monitor_hz = win.refresh_rate_hz().clamp(60, 120);
                 let iw = ctx.cur_w.round() as i32 + 8;
                 let ih = ctx.cur_h.round() as i32 + 6;
                 ctx.last_input_w = iw;
@@ -348,12 +392,21 @@ fn main() {
         }
         if let Ok(mut pr) = pending_prayer_result.try_lock() {
             if let Some((q, list)) = pr.take() {
+                let en = is_english(&ctx.app_state.language);
                 if let Some(first) = list.into_iter().next() {
-                    ctx.prayer_search_status = format!("Ditemukan: {}", first.name);
+                    ctx.prayer_search_status = if en {
+                        format!("Found: {}", first.name)
+                    } else {
+                        format!("Ditemukan: {}", first.name)
+                    };
                     ctx.prayer_search_draft.clear();
                     apply_prayer_region(&mut ctx, first);
                 } else {
-                    ctx.prayer_search_status = format!("'{}' tidak ditemukan", q);
+                    ctx.prayer_search_status = if en {
+                        format!("'{}' not found", q)
+                    } else {
+                        format!("'{}' tidak ditemukan", q)
+                    };
                 }
                 needs_redraw = true;
             }
@@ -369,6 +422,7 @@ fn main() {
                 }
                 WindowEvent::MonitorChanged => {
                     win.sync_monitor_and_raise();
+                    monitor_hz = win.refresh_rate_hz().clamp(60, 120);
                     let iw = ctx.cur_w.round() as i32 + 8;
                     let ih = ctx.cur_h.round() as i32 + 6;
                     ctx.last_input_w = iw;
@@ -506,18 +560,31 @@ fn main() {
                                         RUNNING.store(false, Ordering::SeqCst);
                                     }
                                     UiAction::MediaPrev => {
-                                        thread::spawn(|| {
-                                            let _ = send_mpris_command("Previous");
+                                        let bus = ctx.cached_media.active_bus.clone();
+                                        thread::spawn(move || {
+                                            let _ = send_mpris_command(bus.as_deref(), "Previous");
+                                            thread::sleep(Duration::from_millis(60));
+                                            wake_background_monitor();
                                         });
                                     }
                                     UiAction::MediaPlayPause => {
-                                        thread::spawn(|| {
-                                            let _ = send_mpris_command("PlayPause");
+                                        if ctx.cached_media.has_player {
+                                            ctx.cached_media.playing = !ctx.cached_media.playing;
+                                            ctx.last_media_toggle_at = Some(now);
+                                        }
+                                        let bus = ctx.cached_media.active_bus.clone();
+                                        thread::spawn(move || {
+                                            let _ = send_mpris_command(bus.as_deref(), "PlayPause");
+                                            thread::sleep(Duration::from_millis(50));
+                                            wake_background_monitor();
                                         });
                                     }
                                     UiAction::MediaNext => {
-                                        thread::spawn(|| {
-                                            let _ = send_mpris_command("Next");
+                                        let bus = ctx.cached_media.active_bus.clone();
+                                        thread::spawn(move || {
+                                            let _ = send_mpris_command(bus.as_deref(), "Next");
+                                            thread::sleep(Duration::from_millis(60));
+                                            wake_background_monitor();
                                         });
                                     }
                                     UiAction::MediaSeekBar => {
@@ -546,15 +613,30 @@ fn main() {
                                         toggle_system_mute();
                                     }
                                     UiAction::NotifTest => {
-                                        let samples = [
-                                            ("WhatsApp", "user-available-symbolic", "Budi Santoso", "Halo! Notifikasi WhatsApp tampil mulus di Living Notch Arwiland.", 1u8, "chat"),
-                                            ("Spotify", "audio-x-generic-symbolic", "Lagu Berikutnya Diputar", "Sinkronisasi lirik & spektrum audio aktif di Dynamic Island.", 1u8, "media"),
-                                            ("Keamanan Sistem", "dialog-warning-symbolic", "Peringatan Baterai & Daya", "Contoh notifikasi prioritas penting (Urgent) di Notch.", 2u8, "device"),
-                                            ("Jadwal Sholat", "weather-clear-night-symbolic", "Waktu Sholat Segera Tiba", "10 menit menuju waktu sholat berikutnya.", 1u8, "prayer"),
-                                        ];
+                                        let en = is_english(&ctx.app_state.language);
+                                        let all_samples = if en {
+                                            [
+                                                ("WhatsApp", "user-available-symbolic", "Alex Rivera", "Hey! WhatsApp notifications show smoothly in Arwiland Living Notch.", 1u8, "chat"),
+                                                ("Spotify", "audio-x-generic-symbolic", "Now Playing Next Track", "Live lyric sync & audio spectrum active in Dynamic Island.", 1u8, "media"),
+                                                ("System Security", "dialog-warning-symbolic", "Battery & Power Alert", "Sample high-priority (Urgent) notification in the Notch.", 2u8, "device"),
+                                                ("Prayer Times", "weather-clear-night-symbolic", "Prayer Time Approaching", "10 minutes until the next prayer time.", 1u8, "prayer"),
+                                            ]
+                                        } else {
+                                            [
+                                                ("WhatsApp", "user-available-symbolic", "Budi Santoso", "Halo! Notifikasi WhatsApp tampil mulus di Living Notch Arwiland.", 1u8, "chat"),
+                                                ("Spotify", "audio-x-generic-symbolic", "Lagu Berikutnya Diputar", "Sinkronisasi lirik & spektrum audio aktif di Dynamic Island.", 1u8, "media"),
+                                                ("Keamanan Sistem", "dialog-warning-symbolic", "Peringatan Baterai & Daya", "Contoh notifikasi prioritas penting (Urgent) di Notch.", 2u8, "device"),
+                                                ("Jadwal Sholat", "weather-clear-night-symbolic", "Waktu Sholat Segera Tiba", "10 menit menuju waktu sholat berikutnya.", 1u8, "prayer"),
+                                            ]
+                                        };
+                                        let count = if ctx.app_state.prayer_enabled {
+                                            all_samples.len()
+                                        } else {
+                                            all_samples.len() - 1
+                                        };
                                         let (app, icon, sum, body, urg, cat) =
-                                            samples[sample_notif_idx % samples.len()];
-                                        sample_notif_idx = (sample_notif_idx + 1) % samples.len();
+                                            all_samples[sample_notif_idx % count];
+                                        sample_notif_idx = (sample_notif_idx + 1) % count;
                                         ctx.expanded = false;
                                         ctx.is_hovered = false;
                                         update_target_size(&mut ctx);
@@ -672,14 +754,20 @@ fn main() {
                                     }
                                     UiAction::ShelfPickFile => {
                                         let slot = pending_picked_files.clone();
+                                        let en = is_english(&ctx.app_state.language);
                                         thread::spawn(move || {
                                             #[cfg(target_os = "windows")]
-                                            let paths = win32_window::pick_files_dialog();
+                                            let paths = win32_window::pick_files_dialog(en);
 
                                             #[cfg(not(target_os = "windows"))]
                                             let paths: Vec<PathBuf> = {
+                                                let title_arg = if en {
+                                                    "--title=Pick Files for Arwiland Shelf"
+                                                } else {
+                                                    "--title=Pilih File untuk Rak Arwiland"
+                                                };
                                                 let out = Command::new("zenity")
-                                                    .args(["--file-selection", "--multiple", "--separator=\n", "--title=Pilih File untuk Rak Arwiland"])
+                                                    .args(["--file-selection", "--multiple", "--separator=\n", title_arg])
                                                     .output()
                                                     .or_else(|_| {
                                                         Command::new("kdialog")
@@ -805,9 +893,55 @@ fn main() {
                                     UiAction::SettingSelectAccent(idx) => {
                                         if let Some(preset) = ACCENT_PRESETS.get(idx) {
                                             ctx.app_state.accent_color = preset.id.to_string();
+                                            ctx.app_state.dynamic_color = false;
                                             ctx.lyric_accent_rgb = preset.rgb_f64();
                                             ctx.app_state.save();
                                         }
+                                    }
+                                    UiAction::SettingSelectTheme(theme) => {
+                                        ctx.app_state.ui_theme = theme.as_str().to_string();
+                                        ctx.app_state.save();
+                                    }
+                                    UiAction::SettingToggleDynamicColor => {
+                                        ctx.app_state.dynamic_color = !ctx.app_state.dynamic_color;
+                                        ctx.app_state.save();
+                                    }
+                                    UiAction::SettingToggleLanguage => {
+                                        ctx.app_state.language =
+                                            if is_english(&ctx.app_state.language) {
+                                                "id".to_string()
+                                            } else {
+                                                "en".to_string()
+                                            };
+                                        ctx.prayer_search_status.clear();
+                                        let en = is_english(&ctx.app_state.language);
+                                        ctx.next_prayer_summary = format_compact_idle_summary(
+                                            ctx.app_state.prayer_enabled,
+                                            &ctx.prayer_schedule.next_prayer_name,
+                                            &ctx.prayer_schedule.next_prayer_time,
+                                            en,
+                                        );
+                                        ctx.app_state.save();
+                                    }
+                                    UiAction::SettingTogglePrayer => {
+                                        ctx.app_state.prayer_enabled =
+                                            !ctx.app_state.prayer_enabled;
+                                        if !ctx.app_state.prayer_enabled {
+                                            if ctx.active_tab == ActiveTab::Prayer {
+                                                ctx.set_active_tab(ActiveTab::Media);
+                                            }
+                                            if ctx.prev_tab_before_settings == ActiveTab::Prayer {
+                                                ctx.prev_tab_before_settings = ActiveTab::Media;
+                                            }
+                                        }
+                                        let en = is_english(&ctx.app_state.language);
+                                        ctx.next_prayer_summary = format_compact_idle_summary(
+                                            ctx.app_state.prayer_enabled,
+                                            &ctx.prayer_schedule.next_prayer_name,
+                                            &ctx.prayer_schedule.next_prayer_time,
+                                            en,
+                                        );
+                                        ctx.app_state.save();
                                     }
                                     UiAction::SettingCycleLyricStyle => {
                                         ctx.app_state.lyric_style = match ctx.app_state.lyric_style.as_str() {
@@ -829,6 +963,10 @@ fn main() {
                                     }
                                     UiAction::SettingToggleNotif => {
                                         ctx.app_state.notif_enabled = !ctx.app_state.notif_enabled;
+                                        banner_suppressor.set_hidden(
+                                            ctx.app_state.notif_enabled
+                                                && ctx.app_state.suppress_system_banners,
+                                        );
                                         if !ctx.app_state.notif_enabled {
                                             ctx.active_notif_toast = None;
                                             ctx.notif_toast_remaining = 0.0;
@@ -855,8 +993,16 @@ fn main() {
                             }
                         }
                         3 => {
-                            thread::spawn(|| {
-                                let _ = send_mpris_command("PlayPause");
+                            if ctx.cached_media.has_player {
+                                ctx.cached_media.playing = !ctx.cached_media.playing;
+                                ctx.last_media_toggle_at = Some(now);
+                                needs_redraw = true;
+                            }
+                            let bus = ctx.cached_media.active_bus.clone();
+                            thread::spawn(move || {
+                                let _ = send_mpris_command(bus.as_deref(), "PlayPause");
+                                thread::sleep(Duration::from_millis(50));
+                                wake_background_monitor();
                             });
                         }
                         // Scroll Up
@@ -1061,6 +1207,17 @@ fn main() {
         // 2. 1-Second Ticker: Clock, Prayer Schedule, Pomodoro, Alarm
         if last_sec_tick.elapsed() >= Duration::from_secs(1) {
             last_sec_tick = now;
+
+            #[cfg(target_os = "windows")]
+            {
+                win_health_tick = win_health_tick.wrapping_add(1);
+                if win_health_tick % 2 == 0 && win.ensure_visible_and_topmost() {
+                    monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+                    needs_redraw = true;
+                    urgent_redraw = true;
+                }
+            }
+
             let now_dt = Local::now();
             let new_clock = now_dt.format("%H:%M").to_string();
             if new_clock != ctx.clock_str {
@@ -1068,47 +1225,69 @@ fn main() {
                 needs_redraw = true;
             }
 
-            let region = resolve_region_from_state(
-                &ctx.app_state.selected_city,
-                ctx.app_state.prayer_lat,
-                ctx.app_state.prayer_lon,
-                ctx.app_state.prayer_tz_offset,
-                ctx.app_state.prayer_tz_label.as_deref(),
-            );
-            ctx.prayer_schedule = calculate_prayer_schedule_for_region(&region);
-            let new_prayer_sum = format!(
-                "{} {}",
-                ctx.prayer_schedule.next_prayer_name, ctx.prayer_schedule.next_prayer_time
+            let en = is_english(&ctx.app_state.language);
+            if ctx.app_state.prayer_enabled {
+                let region = resolve_region_from_state(
+                    &ctx.app_state.selected_city,
+                    ctx.app_state.prayer_lat,
+                    ctx.app_state.prayer_lon,
+                    ctx.app_state.prayer_tz_offset,
+                    ctx.app_state.prayer_tz_label.as_deref(),
+                );
+                ctx.prayer_schedule = calculate_prayer_schedule_for_region(&region);
+            }
+            let new_prayer_sum = format_compact_idle_summary(
+                ctx.app_state.prayer_enabled,
+                &ctx.prayer_schedule.next_prayer_name,
+                &ctx.prayer_schedule.next_prayer_time,
+                en,
             );
             if new_prayer_sum != ctx.next_prayer_summary {
                 ctx.next_prayer_summary = new_prayer_sum;
                 needs_redraw = true;
             }
-            if ctx.expanded && ctx.active_tab == ActiveTab::Prayer {
+            if ctx.app_state.prayer_enabled && ctx.expanded && ctx.active_tab == ActiveTab::Prayer {
                 needs_redraw = true;
             }
 
-            // Prayer time arrival notification (once per prayer time per day)
-            let today_prefix = now_dt.format("%Y-%m-%d").to_string();
-            for (p_name, p_time, _) in &ctx.prayer_schedule.prayers {
-                let key = format!("{}-{}-{}", today_prefix, p_name, p_time);
-                if *p_time == ctx.clock_str && ctx.last_notified_prayer != key {
-                    ctx.last_notified_prayer = key;
-                    if ctx.app_state.notif_enabled && ctx.app_state.system_event_notifs {
-                        notif_hub.push_notification(
-                            "Jadwal Sholat",
-                            "weather-clear-night-symbolic",
-                            &format!("Waktu {} Telah Tiba", p_name),
-                            &format!(
-                                "Pukul {} {} untuk wilayah {}",
-                                p_time, ctx.prayer_schedule.tz_label, ctx.prayer_schedule.city
-                            ),
-                            2,
-                            "prayer",
-                        );
-                        play_alert_sound();
+            // Prayer time arrival notification (once per prayer time per day, only when enabled)
+            if ctx.app_state.prayer_enabled {
+                let today_prefix = now_dt.format("%Y-%m-%d").to_string();
+                for (p_name, p_time, _) in &ctx.prayer_schedule.prayers {
+                    let key = format!("{}-{}-{}", today_prefix, p_name, p_time);
+                    if *p_time == ctx.clock_str && ctx.last_notified_prayer != key {
+                        ctx.last_notified_prayer = key;
+                        if ctx.app_state.notif_enabled && ctx.app_state.system_event_notifs {
+                            let p_disp = prayer_display_name(p_name, en);
+                            if en {
+                                notif_hub.push_notification(
+                                    "Prayer Times",
+                                    "weather-clear-night-symbolic",
+                                    &format!("{} Time Has Arrived", p_disp),
+                                    &format!(
+                                        "At {} {} for {}",
+                                        p_time, ctx.prayer_schedule.tz_label, ctx.prayer_schedule.city
+                                    ),
+                                    2,
+                                    "prayer",
+                                );
+                            } else {
+                                notif_hub.push_notification(
+                                    "Jadwal Sholat",
+                                    "weather-clear-night-symbolic",
+                                    &format!("Waktu {} Telah Tiba", p_disp),
+                                    &format!(
+                                        "Pukul {} {} untuk wilayah {}",
+                                        p_time, ctx.prayer_schedule.tz_label, ctx.prayer_schedule.city
+                                    ),
+                                    2,
+                                    "prayer",
+                                );
+                            }
+                            play_alert_sound();
+                        }
+                        break;
                     }
-                    break;
                 }
             }
 
@@ -1121,11 +1300,31 @@ fn main() {
                     if !ctx.pomo_break_mode {
                         ctx.app_state.pomo_completed_sessions += 1;
                         ctx.app_state.save();
+                        if en {
+                            notif_hub.push_notification(
+                                "Focus",
+                                "alarm-symbolic",
+                                "Focus Session Complete!",
+                                "Time to take a short break before the next session.",
+                                1,
+                                "timer",
+                            );
+                        } else {
+                            notif_hub.push_notification(
+                                "Fokus",
+                                "alarm-symbolic",
+                                "Sesi Fokus Selesai!",
+                                "Saatnya istirahat sejenak sebelum sesi berikutnya.",
+                                1,
+                                "timer",
+                            );
+                        }
+                    } else if en {
                         notif_hub.push_notification(
-                            "Fokus",
+                            "Break",
                             "alarm-symbolic",
-                            "Sesi Fokus Selesai!",
-                            "Saatnya istirahat sejenak sebelum sesi berikutnya.",
+                            "Break Time Over",
+                            "Ready to focus again!",
                             1,
                             "timer",
                         );
@@ -1163,17 +1362,31 @@ fn main() {
                     ctx.alarm_ringing = true;
                     ctx.alarm_ring_remaining_secs = 45;
                     play_alert_sound();
-                    notif_hub.push_notification(
-                        "Alarm Pengingat",
-                        "alarm-symbolic",
-                        &format!(
-                            "Alarm {:02}:{:02} Berbunyi!",
-                            ctx.app_state.alarm_hour, ctx.app_state.alarm_min
-                        ),
-                        "Klik tab Fokus untuk mematikan atau tunda 5 menit.",
-                        2,
-                        "alarm",
-                    );
+                    if en {
+                        notif_hub.push_notification(
+                            "Reminder Alarm",
+                            "alarm-symbolic",
+                            &format!(
+                                "Alarm {:02}:{:02} Ringing!",
+                                ctx.app_state.alarm_hour, ctx.app_state.alarm_min
+                            ),
+                            "Click the Focus tab to stop or snooze for 5 minutes.",
+                            2,
+                            "alarm",
+                        );
+                    } else {
+                        notif_hub.push_notification(
+                            "Alarm Pengingat",
+                            "alarm-symbolic",
+                            &format!(
+                                "Alarm {:02}:{:02} Berbunyi!",
+                                ctx.app_state.alarm_hour, ctx.app_state.alarm_min
+                            ),
+                            "Klik tab Fokus untuk mematikan atau tunda 5 menit.",
+                            2,
+                            "alarm",
+                        );
+                    }
                     needs_redraw = true;
                 }
             }
@@ -1194,12 +1407,24 @@ fn main() {
             .last_media_seek_at
             .map(|t| t.elapsed() < Duration::from_millis(1800))
             .unwrap_or(false);
+        let recently_toggled = ctx
+            .last_media_toggle_at
+            .map(|t| t.elapsed() < Duration::from_millis(900))
+            .unwrap_or(false);
         if let Ok(guard) = bg_mon.try_lock() {
             if guard.media_seq != ctx.last_seen_seq {
                 ctx.last_seen_seq = guard.media_seq;
-                let new_m = guard.media.clone();
+                let mut new_m = guard.media.clone();
                 let track_changed = ctx.cached_media.title != new_m.title
                     || ctx.cached_media.artist != new_m.artist;
+                if recently_toggled && !track_changed && new_m.has_player {
+                    if new_m.playing == ctx.cached_media.playing {
+                        ctx.last_media_toggle_at = None;
+                    } else {
+                        // Preserve optimistic Play/Pause state until player confirms
+                        new_m.playing = ctx.cached_media.playing;
+                    }
+                }
                 let art_changed = ctx.cached_media.art_path != new_m.art_path
                     || (ctx.cached_media.art_image.is_none() && new_m.art_image.is_some());
                 let play_changed = ctx.cached_media.playing != new_m.playing;
@@ -1264,7 +1489,7 @@ fn main() {
                 ctx.cached_media.art_path.as_deref(),
                 ctx.cached_media.art_image.as_ref(),
             );
-            if ctx.expanded && ctx.active_tab == ActiveTab::Media {
+            if ctx.app_state.dynamic_color || (ctx.expanded && ctx.active_tab == ActiveTab::Media) {
                 needs_redraw = true;
             }
         }
@@ -1565,6 +1790,47 @@ fn main() {
             needs_redraw = true;
         }
 
+        // Smooth Material 3 Expressive dynamic color transition + play button morph + wavy seekbar amplitude
+        let target_seed = ctx.target_seed_rgb();
+        let color_rate = (dt as f32 * 5.5).min(1.0);
+        let mut m3_morphing = false;
+        for c in 0..3 {
+            let diff = target_seed[c] - ctx.cur_seed_rgb[c];
+            if diff.abs() > 0.35 {
+                ctx.cur_seed_rgb[c] += diff * color_rate;
+                m3_morphing = true;
+            } else if diff.abs() > 0.001 {
+                ctx.cur_seed_rgb[c] = target_seed[c];
+                needs_redraw = true;
+            }
+        }
+        let target_play_morph = if is_playing { 1.0f32 } else { 0.0f32 };
+        let pm_diff = target_play_morph - ctx.play_morph;
+        if pm_diff.abs() > 0.004 {
+            ctx.play_morph += pm_diff * (dt as f32 * 22.0).min(1.0);
+            m3_morphing = true;
+        } else if pm_diff.abs() > 0.0001 {
+            ctx.play_morph = target_play_morph;
+            needs_redraw = true;
+        }
+        let target_wave_amp = if is_playing && !ctx.media_seek_dragging {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let wa_diff = target_wave_amp - ctx.seek_wave_amp;
+        if wa_diff.abs() > 0.004 {
+            ctx.seek_wave_amp += wa_diff * (dt as f32 * 15.0).min(1.0);
+            m3_morphing = true;
+        } else if wa_diff.abs() > 0.0001 {
+            ctx.seek_wave_amp = target_wave_amp;
+            needs_redraw = true;
+        }
+        if m3_morphing {
+            animating_spring = true;
+            needs_redraw = true;
+        }
+
         let iw = ctx.cur_w.round() as i32 + 8;
         let ih = ctx.cur_h.round() as i32 + 6;
         if (ctx.last_input_w - iw).abs() >= 4 || (ctx.last_input_h - ih).abs() >= 4 {
@@ -1597,17 +1863,29 @@ fn main() {
         let frame_budget = Duration::from_micros(1_000_000 / target_fps as u64);
         let since_present = now.duration_since(last_present_at);
 
+        let retry_ready = !last_present_failed || since_present >= Duration::from_millis(500);
         if needs_redraw
+            && retry_ready
             && (urgent_redraw || since_present + Duration::from_micros(500) >= frame_budget)
         {
             let active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
-            win.present(&mut pixmap, active_h);
+            let presented = win.present(&mut pixmap, active_h);
             last_present_at = now;
-            needs_redraw = false;
+            if presented {
+                last_present_failed = false;
+                needs_redraw = false;
+            } else {
+                // Desktop / DWM temporarily unavailable (e.g. Windows pre-login lock screen / UAC);
+                // keep needs_redraw set and retry gently every 500ms without burning CPU.
+                last_present_failed = true;
+                needs_redraw = true;
+            }
         }
 
         // 9. Adaptive high-resolution sleep: exact frame pacing when active, 0% CPU when idle
-        let wait_us: u64 = if needs_redraw {
+        let wait_us: u64 = if last_present_failed {
+            500_000
+        } else if needs_redraw {
             frame_budget
                 .saturating_sub(last_present_at.elapsed())
                 .as_micros() as u64

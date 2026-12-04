@@ -801,12 +801,27 @@ pub fn seek_media_to(
     }
 }
 
-pub fn send_mpris_command(method: &str) -> bool {
+pub fn send_mpris_command(cached_bus: Option<&str>, method: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let Some(conn) = get_session_bus() else {
             return false;
         };
+        // Fast path: call cached active player bus directly (~1ms, no full D-Bus scan!)
+        if let Some(bus) = cached_bus.filter(|b| !b.is_empty()) {
+            if conn
+                .call_method(
+                    Some(bus),
+                    "/org/mpris/MediaPlayer2",
+                    Some("org.mpris.MediaPlayer2.Player"),
+                    method,
+                    &(),
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
         let status = query_media_status();
         let Some(bus) = status
             .active_bus
@@ -826,6 +841,7 @@ pub fn send_mpris_command(method: &str) -> bool {
 
     #[cfg(target_os = "windows")]
     {
+        let _ = cached_bus;
         if let Some(sess) = win_pick_session() {
             let op = match method {
                 "PlayPause" => sess.TryTogglePlayPauseAsync(),
@@ -840,7 +856,7 @@ pub fn send_mpris_command(method: &str) -> bool {
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = method;
+        let _ = (cached_bus, method);
         false
     }
 }

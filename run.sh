@@ -27,8 +27,8 @@ if [ -f "./target/release/arwiland" ]; then
     if [ -f "./assets/arwiland.desktop" ]; then
         sed "s|^Exec=.*|Exec=env MALLOC_ARENA_MAX=2 $HOME/.local/bin/arwiland|" "./assets/arwiland.desktop" > "$HOME/.local/share/applications/arwiland.desktop" 2>/dev/null || true
         if [ -f "$HOME/.config/autostart/arwiland.desktop" ]; then
-            cp -f "$HOME/.local/share/applications/arwiland.desktop" "$HOME/.config/autostart/arwiland.desktop" 2>/dev/null || true
-            printf 'X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=3\n' >> "$HOME/.config/autostart/arwiland.desktop" 2>/dev/null || true
+            sed "s|^Exec=.*|Exec=env MALLOC_ARENA_MAX=2 $HOME/.local/bin/arwiland --autostart|" "$HOME/.local/share/applications/arwiland.desktop" > "$HOME/.config/autostart/arwiland.desktop" 2>/dev/null || true
+            printf 'X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=4\n' >> "$HOME/.config/autostart/arwiland.desktop" 2>/dev/null || true
         fi
     fi
     BIN="./target/release/arwiland"
