@@ -833,7 +833,7 @@ pub fn search_regions_online(query: &str) -> Vec<PrayerRegion> {
             "5",
             "-sG",
             "-H",
-            "User-Agent: Arwiland/0.1 (Linux Dynamic Island; Prayer Schedule Lookup)",
+            "User-Agent: Arwiland/0.0.2 (Linux Dynamic Island; Prayer Schedule Lookup)",
             "-H",
             "Accept-Language: id,en",
             "https://nominatim.openstreetmap.org/search",

@@ -1,19 +1,19 @@
 use std::f32::consts::PI;
-use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, PathBuilder, Pixmap, Point,
-    SpreadMode, Stroke, Transform,
-};
+use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::album_art::AlbumArt;
 use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
 use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
-use crate::state::{is_english, resolve_accent_palette, UiTheme, ACCENT_PRESETS};
+use crate::state::{
+    display_lyric_badge, display_media_title, display_notif_app_name, display_todo_text,
+    is_english, prayer_display_name, resolve_accent_palette, UiTheme, ACCENT_PRESETS,
+};
 use crate::ui_renderer::{
     alpha_scale, bottom_compact_strip_path, bottom_notch_path, draw_header_action_icon, draw_line,
     draw_music_note_icon, draw_next_icon, draw_notif_category_icon, draw_pause_icon,
     draw_play_icon, draw_prev_icon, draw_tab_icon, ease_in_out, fill_circle, fill_round_rect,
-    format_sec_short, notch_path, paint_rgba, rounded_rect_path, stroke_circle, FontEngine,
+    format_sec_short, notch_path, paint_rgba, stroke_circle, FontEngine,
     HitRect, UiAction, UiHitMap,
 };
 
@@ -24,7 +24,7 @@ pub(crate) fn render_island_classic(
     hitmap: &mut UiHitMap,
 ) -> u16 {
     hitmap.clear();
-    pixmap.fill(Color::TRANSPARENT);
+    pixmap.data_mut().fill(0);
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
@@ -270,6 +270,8 @@ fn draw_compact_top_bar(
 
     if has_expanded_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
+            let en = is_english(&ctx.app_state.language);
+            let app_disp = display_notif_app_name(&notif.app_name, en);
             let (nr, ng, nb) = notif.accent_rgb();
             let t_in = ctx.notif_anim_prog.clamp(0.0, 1.0) as f32;
             let ease_in = ease_in_out(t_in);
@@ -277,9 +279,9 @@ fn draw_compact_top_bar(
             let slide_y = (1.0 - ease_in) * 10.0;
 
             let pill_txt = if notif.body.is_empty() {
-                format!("{} • {}", notif.app_name.to_uppercase(), notif.summary)
+                format!("{} • {}", app_disp.to_uppercase(), notif.summary)
             } else {
-                format!("{} • {} — {}", notif.app_name.to_uppercase(), notif.summary, notif.body)
+                format!("{} • {} — {}", app_disp.to_uppercase(), notif.summary, notif.body)
             };
             let sw = fonts.measure_width(&pill_txt, 11.8, true);
             let pill_pad_l = 18.0;
@@ -514,8 +516,13 @@ fn draw_compact_top_bar(
             );
         }
     } else {
+        let en = is_english(&ctx.app_state.language);
         let info = if is_playing {
-            format!("{} — {}", ctx.cached_media.title, ctx.cached_media.artist)
+            format!(
+                "{} — {}",
+                display_media_title(&ctx.cached_media.title, en),
+                ctx.cached_media.artist
+            )
         } else {
             ctx.next_prayer_summary.clone()
         };
@@ -599,8 +606,9 @@ fn draw_volume_osd(
         }
     }
 
+    let en = is_english(&ctx.app_state.language);
     let pct_str = if muted {
-        "Bisu".to_string()
+        if en { "Muted".to_string() } else { "Bisu".to_string() }
     } else {
         format!("{}%", ctx.disp_volume_pct.round() as u32)
     };
@@ -674,8 +682,14 @@ fn draw_live_notification_toast(
     let text_w = (inner_right - text_left).max(40.0);
     let top_cy = (badge_y + 7.0).max(y0 + 14.0);
 
-    let prefix = if notif.urgency >= 2 { "PENTING • " } else { "" };
-    let tag = format!("{}{} • {}", prefix, notif.app_name.to_uppercase(), notif.timestamp_str);
+    let en = is_english(&ctx.app_state.language);
+    let prefix = if notif.urgency >= 2 {
+        if en { "URGENT • " } else { "PENTING • " }
+    } else {
+        ""
+    };
+    let app_disp = display_notif_app_name(&notif.app_name, en);
+    let tag = format!("{}{} • {}", prefix, app_disp.to_uppercase(), notif.timestamp_str);
     let tag_col = (
         ((nr * 0.28 + 0.72).min(1.0) * 255.0) as u8,
         ((ng * 0.28 + 0.72).min(1.0) * 255.0) as u8,
@@ -1063,29 +1077,20 @@ fn draw_page_media(
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
     let acc = pal.light;
 
-    // 58x58 Album Cover Squircle (real artwork when available, accent music-note fallback otherwise)
+    // 58x58 Album Cover Squircle (real artwork when available, flat accent music-note fallback otherwise)
     let art_sz = 58.0;
     if let Some(ref art) = ctx.album_art {
         draw_album_art(pixmap, art, px, py, op);
     } else {
-        if let Some(art_path) = rounded_rect_path(px, py, art_sz, art_sz, 14.0) {
-            let stops = vec![
-                GradientStop::new(0.0, Color::from_rgba8(pal.light.0, pal.light.1, pal.light.2, (255.0 * op) as u8)),
-                GradientStop::new(1.0, Color::from_rgba8(pal.solid.0, pal.solid.1, pal.solid.2, (255.0 * op) as u8)),
-            ];
-            if let Some(grad) = LinearGradient::new(
-                Point::from_xy(px, py),
-                Point::from_xy(px + art_sz, py + art_sz),
-                stops,
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let mut p = Paint::default();
-                p.shader = grad;
-                p.anti_alias = true;
-                pixmap.fill_path(&art_path, &p, FillRule::Winding, Transform::identity(), None);
-            }
-        }
+        fill_round_rect(
+            pixmap,
+            px,
+            py,
+            art_sz,
+            art_sz,
+            14.0,
+            alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op),
+        );
         draw_music_note_icon(pixmap, px + art_sz * 0.5, py + art_sz * 0.5, 1.85, alpha_scale((9, 9, 11, 240), op));
     }
 
@@ -1138,24 +1143,42 @@ fn draw_page_media(
         );
     }
 
+    let en = is_english(&ctx.app_state.language);
     let tx = px + art_sz + 14.0;
     let tw = (ctrl_x - tx - 12.0).max(60.0);
     let state_word = if ctx.cached_media.playing {
-        "DIPUTAR"
+        if en { "PLAYING" } else { "DIPUTAR" }
     } else if ctx.cached_media.has_player {
-        "DIJEDA"
+        if en { "PAUSED" } else { "DIJEDA" }
+    } else if en {
+        "READY"
     } else {
         "SIAP"
     };
-    let src_tag = format!(
-        "{} • {} • {}",
-        ctx.cached_media.player_name.to_uppercase(),
-        state_word,
-        ctx.lyric_provider_badge
-    );
+    let player_disp = if !ctx.cached_media.has_player {
+        if en { "NO PLAYER".to_string() } else { "TIDAK ADA PEMUTAR".to_string() }
+    } else {
+        ctx.cached_media.player_name.to_uppercase()
+    };
+    let title_disp = if !ctx.cached_media.has_player {
+        if en { "No media playing" } else { "Tidak ada media diputar" }
+    } else {
+        display_media_title(&ctx.cached_media.title, en)
+    };
+    let artist_disp = if !ctx.cached_media.has_player {
+        if en {
+            "Play music in Spotify, Chrome, or VLC"
+        } else {
+            "Putar musik di Spotify, Chrome, atau VLC"
+        }
+    } else {
+        ctx.cached_media.artist.as_str()
+    };
+    let badge_disp = display_lyric_badge(&ctx.lyric_provider_badge, en);
+    let src_tag = format!("{} • {} • {}", player_disp, state_word, badge_disp);
     fonts.draw_text_centered_y(pixmap, tx, py + 9.0, &src_tag, 10.4, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 250), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 29.0, &ctx.cached_media.title, 15.2, true, alpha_scale((244, 244, 245, 255), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 47.0, &ctx.cached_media.artist, 12.2, false, alpha_scale((161, 161, 170, 240), op), Some(tw));
+    fonts.draw_text_centered_y(pixmap, tx, py + 29.0, title_disp, 15.2, true, alpha_scale((244, 244, 245, 255), op), Some(tw));
+    fonts.draw_text_centered_y(pixmap, tx, py + 47.0, artist_disp, 12.2, false, alpha_scale((161, 161, 170, 240), op), Some(tw));
 
     // Seek Bar
     let seek_top = py + art_sz + 14.0;
@@ -1381,30 +1404,43 @@ fn draw_page_notif(
 ) {
     fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
+    let en = is_english(&ctx.app_state.language);
     let px = x + 14.0;
     let py = y + 10.0;
     let pw = (w - 28.0).max(80.0);
     let head_cy = py + 12.0;
 
-    let title_w = fonts.draw_text_centered_y(pixmap, px, head_cy, "PUSAT NOTIFIKASI", 10.6, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
-    let badge = format!("{} Baru", ctx.unread_notif_count);
+    let heading = if en { "NOTIFICATION CENTER" } else { "PUSAT NOTIFIKASI" };
+    let title_w = fonts.draw_text_centered_y(pixmap, px, head_cy, heading, 10.6, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
+    let badge = if en {
+        format!("{} New", ctx.unread_notif_count)
+    } else {
+        format!("{} Baru", ctx.unread_notif_count)
+    };
     let bw = fonts.measure_width(&badge, 10.2, true) + 14.0;
     fill_round_rect(pixmap, px + title_w + 8.0, head_cy - 9.0, bw, 18.0, 9.0, alpha_scale((pal.solid.0, pal.solid.1, pal.solid.2, 42), op));
     fonts.draw_text_centered_y(pixmap, px + title_w + 15.0, head_cy, &badge, 10.2, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
 
-    // Right buttons: Tes | Baca Semua | Bersihkan (clean spacing, never collides)
-    let w_clear = fonts.measure_width("Bersihkan", 11.2, true) + 18.0;
-    let w_read = fonts.measure_width("Baca Semua", 11.2, true) + 18.0;
-    let w_test = fonts.measure_width("Tes Notch", 11.2, true) + 18.0;
+    // Right buttons: Test | Read All | Clear (clean spacing, never collides)
+    let lbl_clear = if en { "Clear" } else { "Bersihkan" };
+    let lbl_read = if en { "Read All" } else { "Baca Semua" };
+    let lbl_test = if en { "Test Notch" } else { "Tes Notch" };
+    let w_clear = fonts.measure_width(lbl_clear, 11.2, true) + 18.0;
+    let w_read = fonts.measure_width(lbl_read, 11.2, true) + 18.0;
+    let w_test = fonts.measure_width(lbl_test, 11.2, true) + 18.0;
     let mut bx = px + pw - w_clear;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Bersihkan", false, op, UiAction::NotifClear);
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, lbl_clear, false, op, UiAction::NotifClear);
     bx -= w_read + 6.0;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Baca Semua", false, op, UiAction::NotifMarkRead);
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, lbl_read, false, op, UiAction::NotifMarkRead);
     bx -= w_test + 6.0;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Tes Notch", true, op, UiAction::NotifTest);
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, lbl_test, true, op, UiAction::NotifTest);
 
     if ctx.notif_history.is_empty() {
-        let msg = "Belum ada notifikasi masuk — klik 'Tes Notch' untuk mencoba.";
+        let msg = if en {
+            "No notifications yet — click 'Test Notch' to try it out."
+        } else {
+            "Belum ada notifikasi masuk — klik 'Tes Notch' untuk mencoba."
+        };
         let mw = fonts.measure_width(msg, 12.2, false);
         fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 62.0, msg, 12.2, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
         return;
@@ -1440,7 +1476,7 @@ fn draw_page_notif(
 
         let tx = px + 46.0;
         let tw = (pw - 84.0).max(60.0);
-        let top = format!("{} • {}", item.app_name, item.summary);
+        let top = format!("{} • {}", display_notif_app_name(&item.app_name, en), item.summary);
         if item.body.is_empty() {
             fonts.draw_text_centered_y(pixmap, tx, cy + card_h * 0.5, &top, 12.2, true, alpha_scale((244, 244, 245, 250), op), Some(tw));
         } else {
@@ -1478,6 +1514,7 @@ fn draw_page_focus(
     let gap = 10.0;
     let cw = (w - gap) * 0.5;
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
+    let en = is_english(&ctx.app_state.language);
 
     // LEFT CARD: POMODORO FOKUS
     fill_round_rect(pixmap, x, y, cw, h, 14.0, alpha_scale((17, 17, 20, 255), op));
@@ -1485,9 +1522,20 @@ fn draw_page_focus(
     let ly = y + 12.0;
     let lw = cw - 26.0;
 
-    let ptag = if ctx.pomo_break_mode { "REHAT" } else { "FOKUS" };
+    let ptag = if ctx.pomo_break_mode {
+        if en { "BREAK" } else { "REHAT" }
+    } else if en {
+        "FOCUS"
+    } else {
+        "FOKUS"
+    };
     fonts.draw_text_centered_y(pixmap, lx, ly + 6.0, ptag, 10.4, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
-    let sess = format!("{} Sesi", ctx.app_state.pomo_completed_sessions);
+    let sess = if en {
+        let n = ctx.app_state.pomo_completed_sessions;
+        if n == 1 { "1 Session".to_string() } else { format!("{} Sessions", n) }
+    } else {
+        format!("{} Sesi", ctx.app_state.pomo_completed_sessions)
+    };
     let sw = fonts.measure_width(&sess, 10.6, false);
     fonts.draw_text_centered_y(pixmap, lx + lw - sw, ly + 6.0, &sess, 10.6, false, alpha_scale((161, 161, 170, 220), op), None);
 
@@ -1522,11 +1570,23 @@ fn draw_page_focus(
     fill_round_rect(pixmap, lx, ly + 60.0, (lw * p_frac).max(5.0), 5.0, 2.5, alpha_scale((pal.solid.0, pal.solid.1, pal.solid.2, 255), op));
 
     let btn_y = ly + 76.0;
-    let start_lbl = if ctx.pomo_running { "Jeda" } else { "Mulai" };
+    let start_lbl = if ctx.pomo_running {
+        if en { "Pause" } else { "Jeda" }
+    } else if en {
+        "Start"
+    } else {
+        "Mulai"
+    };
     let w1 = draw_pill_btn(pixmap, fonts, ctx, hitmap, lx, btn_y, start_lbl, true, op, UiAction::PomoStartPause);
     let w2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, lx + w1 + 6.0, btn_y, "Reset", false, op, UiAction::PomoReset);
     let mode_lbl = if ctx.pomo_break_mode {
-        format!("Fokus {}m", ctx.app_state.pomo_focus_mins)
+        if en {
+            format!("Focus {}m", ctx.app_state.pomo_focus_mins)
+        } else {
+            format!("Fokus {}m", ctx.app_state.pomo_focus_mins)
+        }
+    } else if en {
+        format!("Break {}m", ctx.app_state.pomo_break_mins)
     } else {
         format!("Rehat {}m", ctx.app_state.pomo_break_mins)
     };
@@ -1537,11 +1597,22 @@ fn draw_page_focus(
     fill_round_rect(pixmap, rx, y, cw, h, 14.0, alpha_scale((17, 17, 20, 255), op));
     let rlx = rx + 13.0;
 
-    fonts.draw_text_centered_y(pixmap, rlx, ly + 6.0, "ALARM PENGINGAT", 10.4, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
+    fonts.draw_text_centered_y(
+        pixmap,
+        rlx,
+        ly + 6.0,
+        if en { "REMINDER ALARM" } else { "ALARM PENGINGAT" },
+        10.4,
+        true,
+        alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op),
+        None,
+    );
     let astat = if ctx.alarm_ringing {
-        "BERBUNYI!"
+        if en { "RINGING!" } else { "BERBUNYI!" }
     } else if ctx.app_state.alarm_enabled {
-        "AKTIF"
+        if en { "ACTIVE" } else { "AKTIF" }
+    } else if en {
+        "OFF"
     } else {
         "NONAKTIF"
     };
@@ -1571,7 +1642,7 @@ fn draw_page_focus(
         ("+5", UiAction::AlarmAdjustMin(5)),
         ("+1", UiAction::AlarmAdjustMin(1)),
         ("-5", UiAction::AlarmAdjustMin(-5)),
-        ("+1j", UiAction::AlarmAdjustHour(1)),
+        (if en { "+1h" } else { "+1j" }, UiAction::AlarmAdjustHour(1)),
     ];
     for (lbl, act) in alarm_pills {
         let bw = (fonts.measure_width(lbl, 10.6, true) + 12.0).max(28.0);
@@ -1589,13 +1660,15 @@ fn draw_page_focus(
     let tog_lbl = if ctx.alarm_ringing {
         "Stop"
     } else if ctx.app_state.alarm_enabled {
-        "Matikan"
+        if en { "Turn Off" } else { "Matikan" }
+    } else if en {
+        "Enable"
     } else {
         "Aktifkan"
     };
     let aw1 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx, btn_y, tog_lbl, true, op, UiAction::AlarmToggle);
-    let aw2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + 6.0, btn_y, "Tunda 5m", false, op, UiAction::AlarmSnooze5);
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + aw2 + 12.0, btn_y, "-1j", false, op, UiAction::AlarmAdjustHour(-1));
+    let aw2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + 6.0, btn_y, if en { "Snooze 5m" } else { "Tunda 5m" }, false, op, UiAction::AlarmSnooze5);
+    draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + aw2 + 12.0, btn_y, if en { "-1h" } else { "-1j" }, false, op, UiAction::AlarmAdjustHour(-1));
 }
 
 // =============================================================================
@@ -1616,11 +1689,13 @@ fn draw_page_todo(
 ) {
     fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
+    let en = is_english(&ctx.app_state.language);
     let px = x + 14.0;
     let py = y + 10.0;
     let pw = (w - 28.0).max(80.0);
 
-    let add_w = fonts.measure_width("+ Tambah", 11.4, true) + 20.0;
+    let add_lbl = if en { "+ Add" } else { "+ Tambah" };
+    let add_w = fonts.measure_width(add_lbl, 11.4, true) + 20.0;
     let entry_w = (pw - add_w - 8.0).max(80.0);
     let entry_r = HitRect::new(px, py, entry_w, 27.0);
     let focused = ctx.focused_input == Some(InputField::Todo);
@@ -1636,7 +1711,14 @@ fn draw_page_todo(
     hitmap.push(entry_r, UiAction::FocusInput(InputField::Todo));
 
     let display = if ctx.todo_draft.is_empty() && !focused {
-        ("Tulis tugas atau catatan baru…", (120, 120, 132, 220))
+        (
+            if en {
+                "Write a new task or note…"
+            } else {
+                "Tulis tugas atau catatan baru…"
+            },
+            (120, 120, 132, 220),
+        )
     } else {
         (ctx.todo_draft.as_str(), (244, 244, 245, 255))
     };
@@ -1655,10 +1737,14 @@ fn draw_page_todo(
         draw_line(pixmap, cx, entry_r.y + 6.0, cx, entry_r.y + 21.0, 1.5, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op));
     }
 
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, py + 1.0, "+ Tambah", true, op, UiAction::TodoAdd);
+    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, py + 1.0, add_lbl, true, op, UiAction::TodoAdd);
 
     if ctx.app_state.todos.is_empty() {
-        let msg = "Belum ada tugas. Klik kotak di atas, ketik, lalu tekan Enter.";
+        let msg = if en {
+            "No tasks yet. Click the box above, type, and press Enter."
+        } else {
+            "Belum ada tugas. Klik kotak di atas, ketik, lalu tekan Enter."
+        };
         let mw = fonts.measure_width(msg, 12.0, false);
         fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 68.0, msg, 12.0, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
         return;
@@ -1693,7 +1779,8 @@ fn draw_page_todo(
         hitmap.push(HitRect::new(px, cy, pw - 30.0, row_h), UiAction::TodoToggle(idx));
 
         let txt_col = if item.completed { (120, 120, 132, 220) } else { (244, 244, 245, 250) };
-        fonts.draw_text_centered_y(pixmap, px + 32.0, cy + row_h * 0.5, &item.text, 12.2, false, alpha_scale(txt_col, op), Some(pw - 64.0));
+        let todo_disp = display_todo_text(&item.text, en);
+        fonts.draw_text_centered_y(pixmap, px + 32.0, cy + row_h * 0.5, todo_disp, 12.2, false, alpha_scale(txt_col, op), Some(pw - 64.0));
 
         let del_r = HitRect::new(px + pw - 25.0, cy + 4.5, 20.0, 20.0);
         if del_r.contains(ctx.hover_x, ctx.hover_y) {
@@ -1729,24 +1816,35 @@ fn draw_page_shelf(
 
     fill_round_rect(pixmap, px, py, pw, 34.0, 10.0, alpha_scale((22, 22, 26, 255), op));
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
+    let en = is_english(&ctx.app_state.language);
     draw_tab_icon(pixmap, 4, px + 16.0, py + 17.0, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 240), op));
     fonts.draw_text_centered_y(
         pixmap,
         px + 30.0,
         py + 17.0,
-        "Simpan pintasan file cepat ke Rak Arwiland",
+        if en {
+            "Save quick file shortcuts to Arwiland Shelf"
+        } else {
+            "Simpan pintasan file cepat ke Rak Arwiland"
+        },
         12.0,
         false,
         alpha_scale((161, 161, 170, 235), op),
         Some(pw - 170.0),
     );
-    let w_clr = fonts.measure_width("Hapus", 11.4, true) + 20.0;
-    let w_pick = fonts.measure_width("Pilih File", 11.4, true) + 20.0;
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - 6.0, py + 4.5, "Hapus", false, op, UiAction::ShelfClear);
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - w_pick - 12.0, py + 4.5, "Pilih File", true, op, UiAction::ShelfPickFile);
+    let lbl_clr = if en { "Clear" } else { "Hapus" };
+    let lbl_pick = if en { "Pick File" } else { "Pilih File" };
+    let w_clr = fonts.measure_width(lbl_clr, 11.4, true) + 20.0;
+    let w_pick = fonts.measure_width(lbl_pick, 11.4, true) + 20.0;
+    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - 6.0, py + 4.5, lbl_clr, false, op, UiAction::ShelfClear);
+    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - w_pick - 12.0, py + 4.5, lbl_pick, true, op, UiAction::ShelfPickFile);
 
     if ctx.app_state.shelf_files.is_empty() {
-        let msg = "Rak file kosong — klik 'Pilih File' untuk menambahkan file.";
+        let msg = if en {
+            "Shelf is empty — click 'Pick File' to add files."
+        } else {
+            "Rak file kosong — klik 'Pilih File' untuk menambahkan file."
+        };
         let mw = fonts.measure_width(msg, 12.0, false);
         fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 72.0, msg, 12.0, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
         return;
@@ -1810,12 +1908,28 @@ fn draw_page_prayer(
 
     let left_w = (pw - city_bw - 10.0).max(100.0);
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
-    fonts.draw_text_centered_y(pixmap, px, py + 7.0, "JADWAL SHOLAT", 10.4, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op), None);
-    let next_str = format!("{} pukul {} ({})", ps.next_prayer_name, ps.next_prayer_time, ps.countdown_str);
+    let en = is_english(&ctx.app_state.language);
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        py + 7.0,
+        if en { "PRAYER TIMES" } else { "JADWAL SHOLAT" },
+        10.4,
+        true,
+        alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op),
+        None,
+    );
+    let next_p_disp = prayer_display_name(&ps.next_prayer_name, en);
+    let next_str = if en {
+        format!("{} at {} ({})", next_p_disp, ps.next_prayer_time, ps.countdown_str)
+    } else {
+        format!("{} pukul {} ({})", next_p_disp, ps.next_prayer_time, ps.countdown_str)
+    };
     fonts.draw_text_centered_y(pixmap, px, py + 24.0, &next_str, 14.2, true, alpha_scale((244, 244, 245, 255), op), Some(left_w));
 
     let sy = py + 39.0;
-    let cari_w = fonts.measure_width("Cari", 11.4, true) + 20.0;
+    let search_lbl = if en { "Search" } else { "Cari" };
+    let cari_w = fonts.measure_width(search_lbl, 11.4, true) + 20.0;
     let entry_w = (pw - cari_w - 8.0).max(80.0);
     let entry_r = HitRect::new(px, sy, entry_w, 26.0);
     let focused = ctx.focused_input == Some(InputField::PrayerSearch);
@@ -1832,6 +1946,8 @@ fn draw_page_prayer(
 
     let placeholder = if !ctx.prayer_search_status.is_empty() && ctx.prayer_search_draft.is_empty() && !focused {
         ctx.prayer_search_status.as_str()
+    } else if en {
+        "Search city or district (e.g. Jakarta, London, Tokyo)…"
     } else {
         "Cari kota atau kecamatan (mis: Bandung, Coblong, Gubeng)…"
     };
@@ -1845,7 +1961,7 @@ fn draw_page_prayer(
         let cx = (entry_r.x + 11.0 + tw + 1.0).min(entry_r.x + entry_w - 8.0);
         draw_line(pixmap, cx, entry_r.y + 5.5, cx, entry_r.y + 20.5, 1.5, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 255), op));
     }
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, sy + 0.5, "Cari", true, op, UiAction::PrayerSearchSubmit);
+    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, sy + 0.5, search_lbl, true, op, UiAction::PrayerSearchSubmit);
 
     let count = ps.prayers.len().max(1);
     let gap = 6.0;
@@ -1859,9 +1975,10 @@ fn draw_page_prayer(
         let bg = if is_next { (pal.solid.0, pal.solid.1, pal.solid.2, 46) } else { (24, 24, 27, 255) };
         fill_round_rect(pixmap, cx, card_y, card_w, card_h, 11.0, alpha_scale(bg, op));
 
-        let nw = fonts.measure_width(name, 11.0, true);
+        let disp_name = prayer_display_name(name, en);
+        let nw = fonts.measure_width(disp_name, 11.0, true);
         let ncol = if is_next { (pal.light.0, pal.light.1, pal.light.2, 255) } else { (161, 161, 170, 230) };
-        fonts.draw_text_centered_y(pixmap, cx + ((card_w - nw) * 0.5).max(3.0), card_y + card_h * 0.34, name, 11.0, true, alpha_scale(ncol, op), Some(card_w - 6.0));
+        fonts.draw_text_centered_y(pixmap, cx + ((card_w - nw) * 0.5).max(3.0), card_y + card_h * 0.34, disp_name, 11.0, true, alpha_scale(ncol, op), Some(card_w - 6.0));
 
         let t_w = fonts.measure_width(time_str, 13.8, true);
         fonts.draw_text_centered_y(pixmap, cx + ((card_w - t_w) * 0.5).max(3.0), card_y + card_h * 0.70, time_str, 13.8, true, alpha_scale((244, 244, 245, 255), op), None);

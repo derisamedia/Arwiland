@@ -125,6 +125,66 @@ pub fn prayer_display_name(name: &str, en: bool) -> &str {
     }
 }
 
+pub fn display_media_title(title: &str, en: bool) -> &str {
+    if en && title.eq_ignore_ascii_case("Media Aktif") {
+        "Active Media"
+    } else {
+        title
+    }
+}
+
+pub fn display_lyric_badge(badge: &str, en: bool) -> &str {
+    if en && badge.eq_ignore_ascii_case("MEMUAT") {
+        "LOADING"
+    } else {
+        badge
+    }
+}
+
+pub fn display_todo_text(text: &str, en: bool) -> &str {
+    if !en {
+        return text;
+    }
+    match text {
+        "Fokus kerja 2 sesi Pomodoro" => "Focus for 2 Pomodoro sessions",
+        "Minum 8 gelas air putih hari ini" => "Drink 8 glasses of water today",
+        "Coba fitur Notifikasi & Media di Arwiland" => {
+            "Try Notifications & Media features in Arwiland"
+        }
+        other => other,
+    }
+}
+
+pub fn display_notif_app_name(app: &str, en: bool) -> &str {
+    if en {
+        match app {
+            "Notifikasi Sistem" => "System Notification",
+            "Aplikasi Linux" => "Linux App",
+            "Sistem" => "System",
+            "Keamanan Windows" => "Windows Security",
+            "Keamanan Sistem" => "System Security",
+            "Jadwal Sholat" => "Prayer Times",
+            "Alarm Pengingat" => "Reminder Alarm",
+            "Fokus" => "Focus",
+            "Rehat" => "Break",
+            other => other,
+        }
+    } else {
+        match app {
+            "System Notification" => "Notifikasi Sistem",
+            "Linux App" => "Aplikasi Linux",
+            "System" => "Sistem",
+            "Windows Security" => "Keamanan Windows",
+            "System Security" => "Keamanan Sistem",
+            "Prayer Times" => "Jadwal Sholat",
+            "Reminder Alarm" => "Alarm Pengingat",
+            "Focus" => "Fokus",
+            "Break" => "Rehat",
+            other => other,
+        }
+    }
+}
+
 pub fn format_short_date(en: bool) -> String {
     use chrono::Datelike;
     let now = chrono::Local::now();
@@ -950,5 +1010,48 @@ mod tests {
         assert_eq!(UiTheme::Classic.as_str(), "classic");
         assert_eq!(UiTheme::Material3.as_str(), "material3");
         assert_eq!(UiTheme::Material3Glass.as_str(), "material3_glass");
+    }
+
+    #[test]
+    fn english_translation_helpers_cover_fallbacks() {
+        assert_eq!(prayer_display_name("Subuh", true), "Fajr");
+        assert_eq!(prayer_display_name("Dzuhur", true), "Dhuhr");
+        assert_eq!(prayer_display_name("Ashar", true), "Asr");
+        assert_eq!(prayer_display_name("Isya", true), "Isha");
+        assert_eq!(prayer_display_name("Subuh", false), "Subuh");
+
+        assert_eq!(display_media_title("Media Aktif", true), "Active Media");
+        assert_eq!(display_media_title("Media Aktif", false), "Media Aktif");
+        assert_eq!(display_media_title("Custom Track", true), "Custom Track");
+
+        assert_eq!(display_lyric_badge("MEMUAT", true), "LOADING");
+        assert_eq!(display_lyric_badge("MEMUAT", false), "MEMUAT");
+        assert_eq!(display_lyric_badge("APPLE", true), "APPLE");
+
+        assert_eq!(
+            display_todo_text("Fokus kerja 2 sesi Pomodoro", true),
+            "Focus for 2 Pomodoro sessions"
+        );
+        assert_eq!(
+            display_todo_text("Minum 8 gelas air putih hari ini", true),
+            "Drink 8 glasses of water today"
+        );
+        assert_eq!(
+            display_todo_text("Coba fitur Notifikasi & Media di Arwiland", true),
+            "Try Notifications & Media features in Arwiland"
+        );
+        assert_eq!(display_todo_text("Buy milk", true), "Buy milk");
+
+        assert_eq!(
+            display_notif_app_name("Notifikasi Sistem", true),
+            "System Notification"
+        );
+        assert_eq!(display_notif_app_name("Aplikasi Linux", true), "Linux App");
+        assert_eq!(display_notif_app_name("Sistem", true), "System");
+        assert_eq!(
+            display_notif_app_name("Keamanan Windows", true),
+            "Windows Security"
+        );
+        assert_eq!(display_notif_app_name("Prayer Times", false), "Jadwal Sholat");
     }
 }

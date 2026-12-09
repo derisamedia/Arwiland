@@ -4,7 +4,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
@@ -171,6 +171,7 @@ pub struct X11OverlayWindow {
     gc: u32,
     pub width: u16,
     pub height: u16,
+    refresh_hz: u32,
     is_bottom: bool,
     y_offset: i32,
     prev_blit_h: u16,
@@ -300,7 +301,7 @@ impl X11OverlayWindow {
         conn.create_colormap(ColormapAlloc::NONE, cmap, root, argb_visual)
             .map_err(|e| format!("create_colormap failed: {e}"))?;
 
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) = detect_primary_monitor(&conn, root, screen);
         let y_off = y_offset.clamp(0, 64);
         let win_x = mon_x + ((mon_w - width as i32) / 2).max(0);
         let win_y = if is_bottom {
@@ -388,6 +389,7 @@ impl X11OverlayWindow {
             gc,
             width,
             height,
+            refresh_hz,
             is_bottom,
             y_offset: y_off,
             prev_blit_h: height,
@@ -410,7 +412,9 @@ impl X11OverlayWindow {
 
         let screen = &self.conn.setup().roots[self.screen_num];
         let root = screen.root;
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&self.conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if is_bottom {
             mon_y + mon_h - self.height as i32 - y_off
@@ -434,7 +438,9 @@ impl X11OverlayWindow {
         self.prev_blit_h = self.height;
         let screen = &self.conn.setup().roots[self.screen_num];
         let root = screen.root;
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&self.conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if self.is_bottom {
             mon_y + mon_h - self.height as i32 - self.y_offset
@@ -485,7 +491,9 @@ impl X11OverlayWindow {
         self.prev_blit_h = self.height;
         let screen = &self.conn.setup().roots[self.screen_num];
         let root = screen.root;
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&self.conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if self.is_bottom {
             mon_y + mon_h - self.height as i32 - self.y_offset
@@ -548,15 +556,11 @@ impl X11OverlayWindow {
         let _ = self.conn.flush();
     }
 
-    /// Swizzles RGBA -> BGRA in-place and blits the active region (plus full clear when shrinking).
+    /// Swizzles RGBA -> BGRA in-place and blits the exact dirty union `[prev_blit_h ∪ active_h]`
+    /// in as few atomic `put_image` requests as the X11 server's max request size permits.
     pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) -> bool {
         let clamped_active = active_h.min(self.height).max(1);
-        let blit_h = if clamped_active < self.prev_blit_h {
-            // When collapsing/shrinking, always blit full height so zero stale/shadow pixels ever linger
-            self.height
-        } else {
-            clamped_active.max(self.prev_blit_h).min(self.height)
-        };
+        let blit_h = clamped_active.max(self.prev_blit_h).min(self.height);
         self.prev_blit_h = clamped_active;
 
         let (y_start, y_end) = if self.is_bottom {
@@ -575,10 +579,12 @@ impl X11OverlayWindow {
             px.swap(0, 2);
         }
 
-        const STRIP_ROWS: u16 = 64;
+        let max_req = self.conn.maximum_request_bytes();
+        let strip_rows = ((max_req.saturating_sub(64)) / row_bytes)
+            .clamp(64, self.height as usize) as u16;
         let mut y = y_start;
         while y < y_end {
-            let h = STRIP_ROWS.min(y_end - y);
+            let h = strip_rows.min(y_end - y);
             let start = y as usize * row_bytes;
             let end = start + h as usize * row_bytes;
             let _ = self.conn.put_image(
@@ -600,26 +606,25 @@ impl X11OverlayWindow {
     }
 
     pub fn refresh_rate_hz(&self) -> u32 {
-        60
+        self.refresh_hz
     }
 
     pub fn wait_events_us(&self, timeout_us: u64) {
         if timeout_us == 0 {
             return;
         }
-        let timeout_ms = ((timeout_us + 500) / 1000).max(1).min(i32::MAX as u64) as i32;
-        self.wait_events(timeout_ms);
-    }
-
-    pub fn wait_events(&self, timeout_ms: i32) {
         let fd = self.conn.stream().as_raw_fd();
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
+        let ts = libc::timespec {
+            tv_sec: (timeout_us / 1_000_000) as libc::time_t,
+            tv_nsec: ((timeout_us % 1_000_000) * 1_000) as libc::c_long,
+        };
         unsafe {
-            libc::poll(&mut pfd, 1, timeout_ms.max(0));
+            libc::ppoll(&mut pfd, 1, &ts, std::ptr::null());
         }
     }
 
@@ -678,7 +683,14 @@ impl X11OverlayWindow {
                 }
                 Event::EnterNotify(e) => out.push(WindowEvent::PointerEnter(e.event_x, e.event_y)),
                 Event::LeaveNotify(_) => out.push(WindowEvent::PointerLeave),
-                Event::MotionNotify(e) => out.push(WindowEvent::PointerMove(e.event_x, e.event_y)),
+                Event::MotionNotify(e) => {
+                    if let Some(WindowEvent::PointerMove(px, py)) = out.last_mut() {
+                        *px = e.event_x;
+                        *py = e.event_y;
+                    } else {
+                        out.push(WindowEvent::PointerMove(e.event_x, e.event_y));
+                    }
+                }
                 Event::ButtonPress(e) => {
                     out.push(WindowEvent::ButtonDown(e.detail, e.event_x, e.event_y))
                 }
@@ -696,11 +708,28 @@ impl X11OverlayWindow {
     }
 }
 
+fn mode_refresh_hz(res: &randr::GetScreenResourcesCurrentReply, mode_id: u32) -> u32 {
+    if let Some(m) = res.modes.iter().find(|m| m.id == mode_id) {
+        let denom = (m.htotal as u64) * (m.vtotal as u64);
+        if denom > 0 && m.dot_clock > 0 {
+            let hz = ((m.dot_clock as f64) / (denom as f64)).round() as u32;
+            if (30..=360).contains(&hz) {
+                return hz.clamp(60, 144);
+            }
+        }
+    }
+    60
+}
+
 fn detect_primary_monitor(
     conn: &RustConnection,
     root: u32,
     screen: &xproto::Screen,
-) -> (i32, i32, i32, i32) {
+) -> (i32, i32, i32, i32, u32) {
+    let res = randr::get_screen_resources_current(conn, root)
+        .ok()
+        .and_then(|c| c.reply().ok());
+
     if let Some(primary_reply) = randr::get_output_primary(conn, root)
         .ok()
         .and_then(|c| c.reply().ok())
@@ -717,11 +746,16 @@ fn detect_primary_monitor(
                         .and_then(|c| c.reply().ok())
                     {
                         if crtc.width > 0 && crtc.height > 0 {
+                            let hz = res
+                                .as_ref()
+                                .map(|r| mode_refresh_hz(r, crtc.mode))
+                                .unwrap_or(60);
                             return (
                                 crtc.x as i32,
                                 crtc.y as i32,
                                 crtc.width as i32,
                                 crtc.height as i32,
+                                hz,
                             );
                         }
                     }
@@ -730,21 +764,20 @@ fn detect_primary_monitor(
         }
     }
 
-    if let Some(res) = randr::get_screen_resources_current(conn, root)
-        .ok()
-        .and_then(|c| c.reply().ok())
-    {
+    if let Some(ref res) = res {
         for &crtc_id in &res.crtcs {
             if let Some(crtc) = randr::get_crtc_info(conn, crtc_id, res.config_timestamp)
                 .ok()
                 .and_then(|c| c.reply().ok())
             {
                 if crtc.width > 0 && crtc.height > 0 {
+                    let hz = mode_refresh_hz(res, crtc.mode);
                     return (
                         crtc.x as i32,
                         crtc.y as i32,
                         crtc.width as i32,
                         crtc.height as i32,
+                        hz,
                     );
                 }
             }
@@ -756,6 +789,7 @@ fn detect_primary_monitor(
         0,
         screen.width_in_pixels as i32,
         screen.height_in_pixels as i32,
+        60,
     )
 }
 

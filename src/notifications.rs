@@ -47,12 +47,15 @@ impl IslandNotification {
             (0.51, 0.55, 0.97) // Indigo
         } else if app_lower.contains("firefox")
             || app_lower.contains("baterai")
+            || app_lower.contains("battery")
             || app_lower.contains("power")
             || cat_lower.contains("device")
         {
             (0.96, 0.62, 0.04) // Amber Orange
         } else if app_lower.contains("sholat")
+            || app_lower.contains("prayer")
             || app_lower.contains("pomodoro")
+            || app_lower.contains("focus")
             || app_lower.contains("arwiland")
         {
             (0.06, 0.73, 0.51) // Emerald
@@ -85,10 +88,13 @@ impl IslandNotification {
         {
             "audio-x-generic-symbolic"
         } else if app_l.contains("baterai")
+            || app_l.contains("battery")
             || app_l.contains("power")
             || app_l.contains("daya")
             || sum_l.contains("baterai")
+            || sum_l.contains("battery")
             || sum_l.contains("pengisi daya")
+            || sum_l.contains("charger")
             || icon_l.contains("battery")
         {
             "battery-good-charging-symbolic"
@@ -99,7 +105,11 @@ impl IslandNotification {
             } else {
                 "audio-volume-high-symbolic"
             }
-        } else if app_l.contains("sholat") || sum_l.contains("sholat") {
+        } else if app_l.contains("sholat")
+            || app_l.contains("prayer")
+            || sum_l.contains("sholat")
+            || sum_l.contains("prayer")
+        {
             "weather-clear-night-symbolic"
         } else if app_l.contains("pomodoro")
             || sum_l.contains("pomodoro")
@@ -136,6 +146,7 @@ impl IslandNotification {
             "indigo"
         } else if app_lower.contains("firefox")
             || app_lower.contains("baterai")
+            || app_lower.contains("battery")
             || app_lower.contains("daya")
             || app_lower.contains("power")
             || cat_lower.contains("device")

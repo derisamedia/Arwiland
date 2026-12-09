@@ -3,8 +3,7 @@ use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, Point, SpreadMode, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::album_art::AlbumArt;
@@ -12,6 +11,7 @@ use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
 use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
 use crate::state::{
+    display_lyric_badge, display_media_title, display_notif_app_name, display_todo_text,
     is_english, prayer_display_name, resolve_accent_palette, M3Palette, UiTheme, ACCENT_PRESETS,
 };
 
@@ -1816,9 +1816,12 @@ pub(crate) fn draw_notif_category_icon(
             pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
     } else if app_l.contains("baterai")
+        || app_l.contains("battery")
         || app_l.contains("daya")
         || app_l.contains("power")
         || sum_l.contains("baterai")
+        || sum_l.contains("battery")
+        || sum_l.contains("power")
     {
         let mut pb = PathBuilder::new();
         pb.move_to(cx + 1.2, cy - 7.5);
@@ -1857,7 +1860,7 @@ pub fn render_island(
     }
 
     hitmap.clear();
-    pixmap.fill(Color::TRANSPARENT);
+    pixmap.data_mut().fill(0);
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
@@ -2110,6 +2113,8 @@ fn draw_compact_top_bar(
 
     if has_expanded_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
+            let en = is_english(&ctx.app_state.language);
+            let app_disp = display_notif_app_name(&notif.app_name, en);
             let (nr, ng, nb) = notif.accent_rgb();
             let t_in = ctx.notif_anim_prog.clamp(0.0, 1.0) as f32;
             let ease_in = ease_in_out(t_in);
@@ -2117,9 +2122,9 @@ fn draw_compact_top_bar(
             let slide_y = (1.0 - ease_in) * 10.0;
 
             let pill_txt = if notif.body.is_empty() {
-                format!("{} • {}", notif.app_name.to_uppercase(), notif.summary)
+                format!("{} • {}", app_disp.to_uppercase(), notif.summary)
             } else {
-                format!("{} • {} — {}", notif.app_name.to_uppercase(), notif.summary, notif.body)
+                format!("{} • {} — {}", app_disp.to_uppercase(), notif.summary, notif.body)
             };
             let sw = fonts.measure_width(&pill_txt, 11.8, true);
             let pill_pad_l = 18.0;
@@ -2352,8 +2357,13 @@ fn draw_compact_top_bar(
             );
         }
     } else {
+        let en = is_english(&ctx.app_state.language);
         let info = if is_playing {
-            format!("{} — {}", ctx.cached_media.title, ctx.cached_media.artist)
+            format!(
+                "{} — {}",
+                display_media_title(&ctx.cached_media.title, en),
+                ctx.cached_media.artist
+            )
         } else {
             ctx.next_prayer_summary.clone()
         };
@@ -2541,7 +2551,7 @@ fn draw_live_notification_toast(
 
     let badge_sz = 38.0;
     let badge_x = inner_left;
-    let badge_y = y0 + (h - badge_sz) * 0.5 - 1.5 + slide_y;
+    let badge_y = y0 + (h - badge_sz) * 0.5 + slide_y;
     fill_round_rect(
         pixmap,
         badge_x,
@@ -2571,7 +2581,8 @@ fn draw_live_notification_toast(
     } else {
         ""
     };
-    let tag = format!("{}{} • {}", prefix, notif.app_name.to_uppercase(), notif.timestamp_str);
+    let app_disp = display_notif_app_name(&notif.app_name, en);
+    let tag = format!("{}{} • {}", prefix, app_disp.to_uppercase(), notif.timestamp_str);
     let tag_col = (
         ((nr * 0.30 + 0.70).min(1.0) * 255.0) as u8,
         ((ng * 0.30 + 0.70).min(1.0) * 255.0) as u8,
@@ -2626,19 +2637,6 @@ fn draw_live_notification_toast(
             alpha_scale(rgba_u8(m3.on_surface, 252), ease),
             Some(text_w),
         );
-    }
-
-    // Subtle M3 countdown progress indicator at bottom of toast
-    if ctx.notif_toast_total > 0.1 {
-        let rem_frac = (ctx.notif_toast_remaining / ctx.notif_toast_total).clamp(0.0, 1.0) as f32;
-        let bar_w = (inner_right - inner_left).max(40.0);
-        let bar_y = y0 + h - 7.5;
-        let active_rgb = (
-            ((nr * 0.45 + 0.55).min(1.0) * 255.0) as u8,
-            ((ng * 0.45 + 0.55).min(1.0) * 255.0) as u8,
-            ((nb * 0.45 + 0.55).min(1.0) * 255.0) as u8,
-        );
-        draw_m3_linear_progress(pixmap, inner_left, bar_y, bar_w, 2.6, rem_frac, active_rgb, m3.surface_highest, ease);
     }
 }
 
@@ -3139,88 +3137,27 @@ fn draw_page_media(
     let m3 = ctx.active_m3_palette();
     let gt = M3GlassTokens::from_ctx(ctx);
 
-    // ArchiveTune / PixelMusic-inspired Material 3 Expressive surface with subtle dynamic tonal wash
+    // Material 3 Expressive flat surface
     fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
-    if let Some(card_path) = rounded_rect_path(x, y, w, h, 20.0) {
-        let wash_a = if ctx.cached_media.has_player { 68.0 } else { 36.0 };
-        let stops = vec![
-            GradientStop::new(
-                0.0,
-                Color::from_rgba8(
-                    m3.primary_container.0,
-                    m3.primary_container.1,
-                    m3.primary_container.2,
-                    (wash_a * op) as u8,
-                ),
-            ),
-            GradientStop::new(
-                0.55,
-                Color::from_rgba8(
-                    m3.primary_container.0,
-                    m3.primary_container.1,
-                    m3.primary_container.2,
-                    (12.0 * op) as u8,
-                ),
-            ),
-            GradientStop::new(1.0, Color::from_rgba8(0, 0, 0, 0)),
-        ];
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(x, y),
-            Point::from_xy(x + w * 0.72, y + h * 0.85),
-            stops,
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            let mut p = Paint::default();
-            p.shader = grad;
-            p.anti_alias = true;
-            pixmap.fill_path(&card_path, &p, FillRule::Winding, Transform::identity(), None);
-        }
-    }
 
     let px = x + 15.0;
     let py = y + 14.0;
     let pw = (w - 30.0).max(80.0);
 
-    // 58x58 Album Cover Squircle (real artwork when available, M3 tonal gradient fallback otherwise)
+    // 58x58 Album Cover Squircle (real artwork when available, flat M3 tonal fallback otherwise)
     let art_sz = 58.0;
     if let Some(ref art) = ctx.album_art {
         draw_album_art(pixmap, art, px, py, op);
     } else {
-        if let Some(art_path) = rounded_rect_path(px, py, art_sz, art_sz, 15.5) {
-            let stops = vec![
-                GradientStop::new(
-                    0.0,
-                    Color::from_rgba8(
-                        m3.primary.0,
-                        m3.primary.1,
-                        m3.primary.2,
-                        (255.0 * op) as u8,
-                    ),
-                ),
-                GradientStop::new(
-                    1.0,
-                    Color::from_rgba8(
-                        m3.primary_container.0,
-                        m3.primary_container.1,
-                        m3.primary_container.2,
-                        (255.0 * op) as u8,
-                    ),
-                ),
-            ];
-            if let Some(grad) = LinearGradient::new(
-                Point::from_xy(px, py),
-                Point::from_xy(px + art_sz, py + art_sz),
-                stops,
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let mut p = Paint::default();
-                p.shader = grad;
-                p.anti_alias = true;
-                pixmap.fill_path(&art_path, &p, FillRule::Winding, Transform::identity(), None);
-            }
-        }
+        fill_round_rect(
+            pixmap,
+            px,
+            py,
+            art_sz,
+            art_sz,
+            15.5,
+            alpha_scale(rgba_u8(m3.primary, 255), op),
+        );
         draw_music_note_icon(
             pixmap,
             px + art_sz * 0.5,
@@ -3366,7 +3303,7 @@ fn draw_page_media(
     let title_disp = if !ctx.cached_media.has_player {
         if en { "No media playing" } else { "Tidak ada media diputar" }
     } else {
-        ctx.cached_media.title.as_str()
+        display_media_title(&ctx.cached_media.title, en)
     };
     let artist_disp = if !ctx.cached_media.has_player {
         if en {
@@ -3401,7 +3338,11 @@ fn draw_page_media(
         alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
         None,
     );
-    let meta_tag = format!("{} • {}", player_disp, ctx.lyric_provider_badge);
+    let meta_tag = format!(
+        "{} • {}",
+        player_disp,
+        display_lyric_badge(&ctx.lyric_provider_badge, en)
+    );
     let meta_x = tx + chip_w + 7.0;
     let meta_w = (tw - chip_w - 7.0).max(20.0);
     fonts.draw_text_centered_y(
@@ -3902,7 +3843,7 @@ fn draw_page_notif(
 
         let tx = px + 46.0;
         let tw = (pw - 84.0).max(60.0);
-        let top = format!("{} • {}", item.app_name, item.summary);
+        let top = format!("{} • {}", display_notif_app_name(&item.app_name, en), item.summary);
         if item.body.is_empty() {
             fonts.draw_text_centered_y(
                 pixmap,
@@ -4379,7 +4320,8 @@ fn draw_page_todo(
         } else {
             rgba_u8(m3.on_surface, 252)
         };
-        fonts.draw_text_centered_y(pixmap, px + 34.0, cy + row_h * 0.5, &item.text, 12.2, false, alpha_scale(txt_col, op), Some(pw - 66.0));
+        let todo_disp = display_todo_text(&item.text, en);
+        fonts.draw_text_centered_y(pixmap, px + 34.0, cy + row_h * 0.5, todo_disp, 12.2, false, alpha_scale(txt_col, op), Some(pw - 66.0));
 
         let del_r = HitRect::new(px + pw - 26.0, cy + 5.0, 20.0, 20.0);
         let del_hov = del_r.contains(ctx.hover_x, ctx.hover_y);

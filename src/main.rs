@@ -38,8 +38,9 @@ use runtime::{
     CANVAS_HEIGHT, CANVAS_WIDTH, COMPACT_H, EXPANDED_W, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
 };
 use state::{
-    format_compact_idle_summary, format_file_size, is_english, prayer_display_name,
-    resolve_accent_palette, set_autostart_enabled, ShelfFile, TodoItem, ACCENT_PRESETS,
+    display_media_title, format_compact_idle_summary, format_file_size, is_english,
+    prayer_display_name, resolve_accent_palette, set_autostart_enabled, ShelfFile, TodoItem,
+    ACCENT_PRESETS,
 };
 use sysinfo::{get_live_volume_fast, set_system_volume, toggle_system_mute};
 use ui_renderer::{render_island, FontEngine, UiAction, UiHitMap};
@@ -296,7 +297,7 @@ fn main() {
     let mut hitmap = UiHitMap::default();
     let mut events: Vec<WindowEvent> = Vec::with_capacity(32);
 
-    let mut monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+    let mut monitor_hz = win.refresh_rate_hz().clamp(60, 144);
     let startup_at = Instant::now();
     #[cfg(target_os = "windows")]
     let mut post_init_trimmed = false;
@@ -318,7 +319,7 @@ fn main() {
 
     while RUNNING.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f64().clamp(0.001, 0.033);
+        let dt = now.duration_since(last_tick).as_secs_f64().min(0.033);
         last_tick = now;
         let mut urgent_redraw = false;
 
@@ -353,7 +354,7 @@ fn main() {
                     let _ = stage;
                     win.sync_monitor_and_raise();
                 }
-                monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+                monitor_hz = win.refresh_rate_hz().clamp(60, 144);
                 let iw = ctx.cur_w.round() as i32 + 8;
                 let ih = ctx.cur_h.round() as i32 + 6;
                 ctx.last_input_w = iw;
@@ -422,7 +423,7 @@ fn main() {
                 }
                 WindowEvent::MonitorChanged => {
                     win.sync_monitor_and_raise();
-                    monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+                    monitor_hz = win.refresh_rate_hz().clamp(60, 144);
                     let iw = ctx.cur_w.round() as i32 + 8;
                     let ih = ctx.cur_h.round() as i32 + 6;
                     ctx.last_input_w = iw;
@@ -761,17 +762,18 @@ fn main() {
 
                                             #[cfg(not(target_os = "windows"))]
                                             let paths: Vec<PathBuf> = {
-                                                let title_arg = if en {
-                                                    "--title=Pick Files for Arwiland Shelf"
+                                                let title_text = if en {
+                                                    "Pick Files for Arwiland Shelf"
                                                 } else {
-                                                    "--title=Pilih File untuk Rak Arwiland"
+                                                    "Pilih File untuk Rak Arwiland"
                                                 };
+                                                let title_arg = format!("--title={}", title_text);
                                                 let out = Command::new("zenity")
-                                                    .args(["--file-selection", "--multiple", "--separator=\n", title_arg])
+                                                    .args(["--file-selection", "--multiple", "--separator=\n", &title_arg])
                                                     .output()
                                                     .or_else(|_| {
                                                         Command::new("kdialog")
-                                                            .args(["--getopenfilename", "--multiple", "--separate-output"])
+                                                            .args(["--title", title_text, "--getopenfilename", "--multiple", "--separate-output"])
                                                             .output()
                                                     });
                                                 if let Ok(o) = out {
@@ -1005,81 +1007,60 @@ fn main() {
                                 wake_background_monitor();
                             });
                         }
-                        // Scroll Up
+                        // Scroll Up (list scrolling only in Notif / Todo / Shelf when expanded)
                         4 => {
                             if ctx.expanded {
                                 match ctx.active_tab {
                                     ActiveTab::Notif => {
+                                        let prev = ctx.notif_scroll_idx;
                                         ctx.notif_scroll_idx = ctx.notif_scroll_idx.saturating_sub(1);
+                                        if ctx.notif_scroll_idx != prev {
+                                            needs_redraw = true;
+                                        }
                                     }
                                     ActiveTab::Todo => {
+                                        let prev = ctx.todo_scroll_idx;
                                         ctx.todo_scroll_idx = ctx.todo_scroll_idx.saturating_sub(1);
+                                        if ctx.todo_scroll_idx != prev {
+                                            needs_redraw = true;
+                                        }
                                     }
                                     ActiveTab::Shelf => {
+                                        let prev = ctx.shelf_scroll_idx;
                                         ctx.shelf_scroll_idx = ctx.shelf_scroll_idx.saturating_sub(1);
+                                        if ctx.shelf_scroll_idx != prev {
+                                            needs_redraw = true;
+                                        }
                                     }
-                                    _ => {
-                                        let next = (ctx.cur_volume_pct + 5).min(100);
-                                        ctx.cur_volume_pct = next;
-                                        ctx.cur_volume_muted = false;
-                                        ctx.last_vol_set_at = Some(now);
-                                        set_system_volume(next);
-                                    }
+                                    _ => {}
                                 }
-                            } else {
-                                let next = (ctx.cur_volume_pct + 5).min(100);
-                                ctx.cur_volume_pct = next;
-                                ctx.cur_volume_muted = false;
-                                ctx.last_vol_set_at = Some(now);
-                                if ctx.vol_osd_remaining <= 0.0 {
-                                    ctx.vol_osd_anim_prog = 0.0;
-                                }
-                                ctx.vol_osd_remaining = 2.0;
-                                update_target_size(&mut ctx);
-                                set_system_volume(next);
                             }
-                            needs_redraw = true;
                         }
-                        // Scroll Down
+                        // Scroll Down (list scrolling only in Notif / Todo / Shelf when expanded)
                         5 => {
                             if ctx.expanded {
                                 match ctx.active_tab {
                                     ActiveTab::Notif => {
                                         if ctx.notif_scroll_idx + 3 < ctx.notif_history.len() {
                                             ctx.notif_scroll_idx += 1;
+                                            needs_redraw = true;
                                         }
                                     }
                                     ActiveTab::Todo => {
                                         if ctx.todo_scroll_idx + 4 < ctx.app_state.todos.len() {
                                             ctx.todo_scroll_idx += 1;
+                                            needs_redraw = true;
                                         }
                                     }
                                     ActiveTab::Shelf => {
                                         if ctx.shelf_scroll_idx + 4 < ctx.app_state.shelf_files.len() {
                                             ctx.shelf_scroll_idx += 1;
+                                            needs_redraw = true;
                                         }
                                     }
-                                    _ => {
-                                        let next = ctx.cur_volume_pct.saturating_sub(5);
-                                        ctx.cur_volume_pct = next;
-                                        ctx.cur_volume_muted = false;
-                                        ctx.last_vol_set_at = Some(now);
-                                        set_system_volume(next);
-                                    }
+                                    _ => {}
                                 }
-                            } else {
-                                let next = ctx.cur_volume_pct.saturating_sub(5);
-                                ctx.cur_volume_pct = next;
-                                ctx.cur_volume_muted = false;
-                                ctx.last_vol_set_at = Some(now);
-                                if ctx.vol_osd_remaining <= 0.0 {
-                                    ctx.vol_osd_anim_prog = 0.0;
-                                }
-                                ctx.vol_osd_remaining = 2.0;
-                                update_target_size(&mut ctx);
-                                set_system_volume(next);
                             }
-                            needs_redraw = true;
                         }
                         _ => {}
                     }
@@ -1212,7 +1193,7 @@ fn main() {
             {
                 win_health_tick = win_health_tick.wrapping_add(1);
                 if win_health_tick % 2 == 0 && win.ensure_visible_and_topmost() {
-                    monitor_hz = win.refresh_rate_hz().clamp(60, 120);
+                    monitor_hz = win.refresh_rate_hz().clamp(60, 144);
                     needs_redraw = true;
                     urgent_redraw = true;
                 }
@@ -1666,11 +1647,12 @@ fn main() {
             }
 
             // Dynamic compact notch width breathing smoothly with lyrics
+            let en = is_english(&ctx.app_state.language);
             let max_lw = ctx.app_state.max_lyric_width.clamp(480, 820) as f64;
             let disp = if !ctx.cur_lyric.is_empty() {
                 ctx.cur_lyric.as_str()
             } else {
-                ctx.cached_media.title.as_str()
+                display_media_title(&ctx.cached_media.title, en)
             };
             let text_w = fonts.measure_width(disp, 12.4, true) as f64;
             let ideal_w = (text_w + 150.0).clamp(280.0, max_lw);
@@ -1833,13 +1815,16 @@ fn main() {
 
         let iw = ctx.cur_w.round() as i32 + 8;
         let ih = ctx.cur_h.round() as i32 + 6;
-        if (ctx.last_input_w - iw).abs() >= 4 || (ctx.last_input_h - ih).abs() >= 4 {
+        let input_thresh = if animating_spring { 24 } else { 2 };
+        if (ctx.last_input_w - iw).abs() >= input_thresh
+            || (ctx.last_input_h - ih).abs() >= input_thresh
+        {
             ctx.last_input_w = iw;
             ctx.last_input_h = ih;
             win.set_input_region(iw, ih);
         }
 
-        // 8. Frame-Paced Render & Blit (60..120 FPS adaptive, coalescing high-Hz mouse moves)
+        // 8. Drift-Free Native-Hz Frame-Paced Render & Blit (coalescing high-Hz mouse moves)
         let active_anim = animating_spring
             || is_playing
             || ctx.vol_osd_remaining > 0.0
@@ -1850,27 +1835,23 @@ fn main() {
             || leave_collapse_at.is_some()
             || ctx.focused_input.is_some();
 
-        let target_fps = if animating_spring
-            || ctx.vol_osd_remaining > 0.0
-            || ctx.notif_toast_remaining > 0.0
-            || ctx.lyric_anim_prog < 1.0
-            || ctx.media_lyric_anim_prog < 1.0
-        {
-            monitor_hz
-        } else {
-            60
-        };
+        let target_fps = monitor_hz.clamp(60, 144);
         let frame_budget = Duration::from_micros(1_000_000 / target_fps as u64);
         let since_present = now.duration_since(last_present_at);
+        let next_deadline = last_present_at + frame_budget;
 
         let retry_ready = !last_present_failed || since_present >= Duration::from_millis(500);
         if needs_redraw
             && retry_ready
-            && (urgent_redraw || since_present + Duration::from_micros(500) >= frame_budget)
+            && (urgent_redraw || now + Duration::from_micros(400) >= next_deadline)
         {
             let active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
             let presented = win.present(&mut pixmap, active_h);
-            last_present_at = now;
+            last_present_at = if urgent_redraw || since_present >= frame_budget * 2 {
+                now
+            } else {
+                next_deadline.min(Instant::now())
+            };
             if presented {
                 last_present_failed = false;
                 needs_redraw = false;
@@ -1886,14 +1867,18 @@ fn main() {
         let wait_us: u64 = if last_present_failed {
             500_000
         } else if needs_redraw {
-            frame_budget
-                .saturating_sub(last_present_at.elapsed())
+            let next_frame = last_present_at + frame_budget;
+            next_frame
+                .saturating_duration_since(Instant::now())
                 .as_micros() as u64
         } else if active_anim {
-            frame_budget
-                .saturating_sub(last_present_at.elapsed())
-                .as_micros()
-                .max(1000) as u64
+            let now_after = Instant::now();
+            let next_frame = last_present_at + frame_budget;
+            if next_frame > now_after {
+                next_frame.duration_since(now_after).as_micros() as u64
+            } else {
+                frame_budget.as_micros().min(8_000) as u64
+            }
         } else {
             250_000
         };
