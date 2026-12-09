@@ -6,7 +6,8 @@ use std::ptr;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
@@ -16,9 +17,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentProcess, SetProcessWorkingSetSize, SetWaitableTimer,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+    CreateMutexW, CreateWaitableTimerExW, GetCurrentProcess, SetProcessWorkingSetSize,
+    SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -33,21 +37,76 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, MB_ICONASTERISK, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsWindowVisible, LoadCursorW,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW,
+    CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MB_ICONASTERISK, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+    WM_APP, WM_CHAR, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+
+const WM_ARWILAND_RESYNC: u32 = WM_APP + 1;
+const WTS_CONSOLE_CONNECT: u32 = 0x1;
+const WTS_REMOTE_CONNECT: u32 = 0x3;
+const WTS_SESSION_UNLOCK: u32 = 0x8;
+const PBT_APMRESUMESUSPEND: u32 = 0x7;
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
+
+/// Guard holding the Windows single-instance named mutex.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Ensures only one `arwiland.exe` runs per user session. If an instance is already running,
+/// posts `WM_ARWILAND_RESYNC` to wake/raise/repaint its overlay and returns `None`.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\ArwilandOverlaySingleInstance"))
+        else {
+            return Some(SingleInstanceGuard {
+                handle: HANDLE::default(),
+            });
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            for attempt in 0..2 {
+                if let Ok(existing) = FindWindowW(w!("ArwilandOverlayClass"), PCWSTR::null()) {
+                    if !existing.is_invalid() {
+                        let _ = PostMessageW(existing, WM_ARWILAND_RESYNC, WPARAM(0), LPARAM(0));
+                        let _ = CloseHandle(handle);
+                        return None;
+                    }
+                }
+                if attempt == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            // Mutex existed without a visible window class (e.g. shutting down); exit cleanly if another process holds it
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum WindowEvent {
     Expose,
-    #[allow(dead_code)]
     MonitorChanged,
     PointerEnter(i16, i16),
     PointerLeave,
@@ -63,6 +122,7 @@ pub enum WindowEvent {
 struct WndState {
     events: RefCell<Vec<WindowEvent>>,
     tracking_mouse: RefCell<bool>,
+    taskbar_created_msg: u32,
 }
 
 pub struct Win32OverlayWindow {
@@ -77,6 +137,7 @@ pub struct Win32OverlayWindow {
     pub height: u16,
     win_x: i32,
     win_y: i32,
+    last_mon_rect: (i32, i32, i32, i32),
     is_bottom: bool,
     y_offset: i32,
     prev_blit_h: u16,
@@ -101,7 +162,16 @@ fn primary_monitor_rect() -> (i32, i32, i32, i32) {
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let r = info.rcMonitor;
-            return (r.left, r.top, r.right - r.left, r.bottom - r.top);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                return (r.left, r.top, w, h);
+            }
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        if sw > 0 && sh > 0 {
+            return (0, 0, sw, sh);
         }
     }
     (0, 0, 1920, 1080)
@@ -129,7 +199,29 @@ unsafe extern "system" fn wndproc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndState;
     if !ptr.is_null() {
         let st = &*ptr;
+        if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+            st.events.borrow_mut().push(WindowEvent::MonitorChanged);
+            return LRESULT(0);
+        }
         match msg {
+            WM_ARWILAND_RESYNC | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                st.events.borrow_mut().push(WindowEvent::MonitorChanged);
+            }
+            WM_WTSSESSION_CHANGE => {
+                let ev = wparam.0 as u32;
+                if ev == WTS_SESSION_UNLOCK
+                    || ev == WTS_CONSOLE_CONNECT
+                    || ev == WTS_REMOTE_CONNECT
+                {
+                    st.events.borrow_mut().push(WindowEvent::MonitorChanged);
+                }
+            }
+            WM_POWERBROADCAST => {
+                let ev = wparam.0 as u32;
+                if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                    st.events.borrow_mut().push(WindowEvent::MonitorChanged);
+                }
+            }
             WM_PAINT => {
                 st.events.borrow_mut().push(WindowEvent::Expose);
             }
@@ -266,13 +358,16 @@ impl Win32OverlayWindow {
             let state_box = Box::new(WndState {
                 events: RefCell::new(Vec::with_capacity(32)),
                 tracking_mouse: RefCell::new(false),
+                taskbar_created_msg: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
             let state_ptr = Box::into_raw(state_box);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
             // Allocate persistent 32-bit top-down BGRA DIBSection for zero-alloc UpdateLayeredWindow blits
             let hdc_mem = CreateCompatibleDC(HDC::default());
             if hdc_mem.is_invalid() {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
                 drop(Box::from_raw(state_ptr));
                 return Err("CreateCompatibleDC failed".to_string());
@@ -295,13 +390,28 @@ impl Win32OverlayWindow {
             let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
                 .map_err(|e| {
                     let _ = DeleteDC(hdc_mem);
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
                     let _ = DestroyWindow(hwnd);
                     drop(Box::from_raw(state_ptr));
                     format!("CreateDIBSection failed: {e}")
                 })?;
 
             let old_obj = SelectObject(hdc_mem, hbmp);
+
+            // First ShowWindow call in a Win32 process can be overridden by STARTUPINFO.wShowWindow
+            // (e.g. SW_HIDE / SW_SHOWMINIMIZED from startup launchers). Calling it twice + SetWindowPos
+            // guarantees the overlay is always visible and topmost on Windows startup.
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                win_x,
+                win_y,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
 
             let frame_timer = CreateWaitableTimerExW(
                 None,
@@ -326,6 +436,7 @@ impl Win32OverlayWindow {
                 height,
                 win_x,
                 win_y,
+                last_mon_rect: (mon_x, mon_y, mon_w, mon_h),
                 is_bottom,
                 y_offset: y_off,
                 prev_blit_h: height,
@@ -339,9 +450,33 @@ impl Win32OverlayWindow {
         self.refresh_hz
     }
 
-    #[allow(dead_code)]
     pub fn sync_monitor_and_raise(&mut self) {
+        self.refresh_hz = primary_monitor_refresh_hz();
         self.set_position(self.is_bottom, self.y_offset);
+    }
+
+    /// Lightweight periodic self-heal for Windows startup / ARSO lock screen unlock / Explorer restart / Win+D.
+    /// Returns `true` if visibility, topmost Z-order, monitor bounds, or an unpresented layered surface had to be restored.
+    pub fn ensure_visible_and_topmost(&mut self) -> bool {
+        let cur_mon = primary_monitor_rect();
+        let needs_repair = unsafe {
+            let visible = IsWindowVisible(self.hwnd).as_bool();
+            let iconic = IsIconic(self.hwnd).as_bool();
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let has_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            let has_layered = (ex & WS_EX_LAYERED.0) != 0;
+            !visible
+                || iconic
+                || !has_topmost
+                || !has_layered
+                || cur_mon != self.last_mon_rect
+                || self.full_present_needed
+        };
+        if needs_repair {
+            self.sync_monitor_and_raise();
+            return true;
+        }
+        false
     }
 
     pub fn set_position(&mut self, is_bottom: bool, y_offset: i32) {
@@ -351,6 +486,7 @@ impl Win32OverlayWindow {
         self.prev_blit_h = self.height;
         self.full_present_needed = true;
         let (mon_x, mon_y, mon_w, mon_h) = primary_monitor_rect();
+        self.last_mon_rect = (mon_x, mon_y, mon_w, mon_h);
         self.win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         self.win_y = if is_bottom {
             mon_y + mon_h - self.height as i32 - y_off
@@ -358,6 +494,13 @@ impl Win32OverlayWindow {
             mon_y + y_off
         };
         unsafe {
+            let required_ex =
+                (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+            let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            if (cur_ex & WS_EX_LAYERED.0) == 0 {
+                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, (cur_ex | required_ex) as i32);
+            }
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -375,6 +518,7 @@ impl Win32OverlayWindow {
 
     pub fn raise(&self) {
         unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -382,7 +526,7 @@ impl Win32OverlayWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
     }
@@ -395,12 +539,13 @@ impl Win32OverlayWindow {
     }
 
     /// Copies premultiplied RGBA -> premultiplied BGRA only for dirty rows and uploads via UpdateLayeredWindowIndirect.
-    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) {
+    /// Returns `true` if DWM/Win32 accepted the layered surface update.
+    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) -> bool {
         let src = pixmap.data();
         let row_bytes = (self.width as usize) * 4;
         let total = row_bytes * (self.height as usize);
         if src.len() < total || self.dib_bits.is_null() {
-            return;
+            return false;
         }
 
         let clamped_active = active_h.min(self.height).max(1);
@@ -420,6 +565,10 @@ impl Win32OverlayWindow {
         let byte_end = y_end as usize * row_bytes;
 
         unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+
             let dst = std::slice::from_raw_parts_mut(self.dib_bits, total);
             for (s, d) in src[byte_start..byte_end]
                 .chunks_exact(4)
@@ -469,8 +618,10 @@ impl Win32OverlayWindow {
                     &dirty
                 },
             };
-            if !UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool() {
-                let _ = UpdateLayeredWindow(
+            let ok = if UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool() {
+                true
+            } else {
+                UpdateLayeredWindow(
                     self.hwnd,
                     HDC::default(),
                     Some(&pt_dst),
@@ -480,9 +631,15 @@ impl Win32OverlayWindow {
                     COLORREF(0),
                     Some(&blend),
                     ULW_ALPHA,
-                );
+                )
+                .is_ok()
+            };
+            if ok {
+                self.full_present_needed = false;
+            } else {
+                self.full_present_needed = true;
             }
-            self.full_present_needed = false;
+            ok
         }
     }
 
@@ -547,6 +704,7 @@ impl Drop for Win32OverlayWindow {
                 let _ = DeleteDC(self.hdc_mem);
             }
             if !self.hwnd.is_invalid() {
+                let _ = WTSUnRegisterSessionNotification(self.hwnd);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -584,10 +742,22 @@ pub fn open_file_default(path: &str) {
     }
 }
 
-pub fn pick_files_dialog() -> Vec<PathBuf> {
+pub fn pick_files_dialog(en: bool) -> Vec<PathBuf> {
     let mut buf = vec![0u16; 32768];
-    let filter: Vec<u16> = "Semua File\0*.*\0\0".encode_utf16().collect();
-    let title: Vec<u16> = "Pilih File untuk Rak Arwiland\0".encode_utf16().collect();
+    let filter: Vec<u16> = if en {
+        "All Files\0*.*\0\0"
+    } else {
+        "Semua File\0*.*\0\0"
+    }
+    .encode_utf16()
+    .collect();
+    let title: Vec<u16> = if en {
+        "Pick Files for Arwiland Shelf\0"
+    } else {
+        "Pilih File untuk Rak Arwiland\0"
+    }
+    .encode_utf16()
+    .collect();
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

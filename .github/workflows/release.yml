@@ -72,16 +72,17 @@ jobs:
           StartupNotify=false
           EOF
 
-          cp pkg-deb/usr/share/applications/arwiland.desktop pkg-deb/etc/xdg/autostart/arwiland.desktop
+          sed 's|^Exec=.*|Exec=env MALLOC_ARENA_MAX=2 /usr/bin/arwiland --autostart|' pkg-deb/usr/share/applications/arwiland.desktop > pkg-deb/etc/xdg/autostart/arwiland.desktop
+          printf 'X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=4\n' >> pkg-deb/etc/xdg/autostart/arwiland.desktop
 
           cat << 'EOF' > pkg-deb/DEBIAN/control
           Package: arwiland
-          Version: 0.0.1
+          Version: 0.0.2
           Section: utils
           Priority: optional
           Architecture: amd64
           Depends: libc6, curl
-          Maintainer: Siti Arwiyah,S. Kom <yuimizuno86@gmail.com>
+          Maintainer: Siti Arwiyah, S.Kom <yuimizuno86@gmail.com>
           Description: Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
            Pure-Rust zero-GTK4 Dynamic Island & Living Notch with Media Player,
            Word-Synced Lyrics, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
@@ -95,7 +96,7 @@ jobs:
 
           cat << EOF > "$RPM_TOP/SPECS/arwiland.spec"
           Name:           arwiland
-          Version:        0.0.1
+          Version:        0.0.2
           Release:        1
           Summary:        Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
           License:        MIT
@@ -166,7 +167,7 @@ jobs:
           # --- 2. NSIS Installer (Setup.exe) ---
           $nsis = @'
           !include "MUI2.nsh"
-          Name "Arwiland v0.0.1"
+          Name "Arwiland v0.0.2"
           OutFile "Arwiland-Windows-x64-Setup.exe"
           InstallDir "$LOCALAPPDATA\Programs\Arwiland"
           RequestExecutionLevel user
@@ -188,12 +189,12 @@ jobs:
           !insertmacro MUI_LANGUAGE "Indonesian"
           !insertmacro MUI_LANGUAGE "English"
 
-          VIProductVersion "0.0.1.0"
+          VIProductVersion "0.0.2.0"
           VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Arwiland"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Siti Arwiyah,S. Kom"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Siti Arwiyah, S.Kom"
           VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Arwiland - Dynamic Island & Living Notch Installer"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) Siti Arwiyah,S. Kom"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.1.0"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) Siti Arwiyah, S.Kom"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.2.0"
 
           Section "Install"
             SetOutPath "$INSTDIR"
@@ -204,9 +205,9 @@ jobs:
             WriteUninstaller "$INSTDIR\Uninstall.exe"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayName" "Arwiland - Dynamic Island & Living Notch"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayIcon" "$INSTDIR\arwiland.exe,0"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "Publisher" "Siti Arwiyah,S. Kom"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "Publisher" "Siti Arwiyah, S.Kom"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.1"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.2"
           SectionEnd
 
           Section "Uninstall"
@@ -218,6 +219,7 @@ jobs:
             RMDir "$SMPROGRAMS\Arwiland"
             Delete "$DESKTOP\Arwiland.lnk"
             Delete "$SMSTARTUP\Arwiland.cmd"
+            DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Arwiland"
             DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland"
           SectionEnd
           '@
@@ -264,9 +266,9 @@ jobs:
       - name: Publish Release to GitHub Releases Tab
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.1-pure-rust' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.2-pure-rust' }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} — Pure Rust (Linux & Windows 10/11)', github.ref_name) || 'Arwiland v0.0.1-pure-rust — Pure Rust (Linux & Windows 10/11)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} — Pure Rust (Linux & Windows 10/11)', github.ref_name) || 'Arwiland v0.0.2-pure-rust — Pure Rust (Linux & Windows 10/11)' }}
           body: |
             ## 🏝️ Arwiland — Pure Rust (Zero GTK4)
             Aplikasi **100% Native Pure Rust** yang ringan untuk **Linux** dan **Windows 10/11**. Pilih installer sesuai sistem operasi kamu:

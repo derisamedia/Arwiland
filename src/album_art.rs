@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 pub const ALBUM_ART_SIZE: u32 = 58;
-const ALBUM_ART_RADIUS: f32 = 14.0;
+const ALBUM_ART_RADIUS: f32 = 15.5;
 const MAX_RAW_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -14,6 +14,111 @@ pub struct AlbumArt {
     pub size: u32,
     /// Premultiplied RGBA8 pixels with anti-aliased rounded-square (squircle) mask baked in.
     pub premul_rgba: Vec<u8>,
+    /// Extracted vibrant Material 3 seed color from the album artwork (for Dynamic Color).
+    pub seed_rgb: Option<(u8, u8, u8)>,
+}
+
+/// Extracts a vibrant Material You seed color from an RGBA image using 24-bucket hue scoring.
+fn extract_seed_rgb(rgba: &image::RgbaImage) -> Option<(u8, u8, u8)> {
+    const BUCKETS: usize = 24;
+    let mut score = [0.0f32; BUCKETS];
+    let mut sum_r = [0.0f32; BUCKETS];
+    let mut sum_g = [0.0f32; BUCKETS];
+    let mut sum_b = [0.0f32; BUCKETS];
+    let mut sum_w = [0.0f32; BUCKETS];
+
+    let mut fallback_r = 0.0f32;
+    let mut fallback_g = 0.0f32;
+    let mut fallback_b = 0.0f32;
+    let mut fallback_w = 0.0f32;
+
+    let (w, h) = rgba.dimensions();
+    // Sample every 2nd pixel (29x29 = 841 pixels -> microseconds!)
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let p = rgba.get_pixel(x, y);
+            if p[3] < 128 {
+                continue;
+            }
+            let r = p[0] as f32 / 255.0;
+            let g = p[1] as f32 / 255.0;
+            let b = p[2] as f32 / 255.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let delta = max - min;
+            let l = (max + min) * 0.5;
+
+            fallback_r += r;
+            fallback_g += g;
+            fallback_b += b;
+            fallback_w += 1.0;
+
+            if delta < 0.08 || l < 0.12 || l > 0.90 {
+                continue;
+            }
+            let sat = if l < 0.5 {
+                delta / (max + min).max(1e-4)
+            } else {
+                delta / (2.0 - max - min).max(1e-4)
+            };
+            if sat < 0.18 {
+                continue;
+            }
+
+            let mut hue = if (max - r).abs() < 1e-5 {
+                60.0 * (((g - b) / delta) % 6.0)
+            } else if (max - g).abs() < 1e-5 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            if hue < 0.0 {
+                hue += 360.0;
+            }
+            let b_idx = ((hue / 15.0).floor() as usize) % BUCKETS;
+            // Favor saturated mid-tone pixels (just like Material Color Utilities Score)
+            let lum_pref = 1.0 - ((l - 0.52).abs() * 1.4).min(0.85);
+            let weight = sat * sat * lum_pref;
+            score[b_idx] += weight;
+            sum_r[b_idx] += r * weight;
+            sum_g[b_idx] += g * weight;
+            sum_b[b_idx] += b * weight;
+            sum_w[b_idx] += weight;
+        }
+    }
+
+    let mut best_idx = None;
+    let mut best_score = 0.0f32;
+    for i in 0..BUCKETS {
+        // Smooth score with neighboring hue buckets so dominant gradients win cleanly
+        let prev = (i + BUCKETS - 1) % BUCKETS;
+        let next = (i + 1) % BUCKETS;
+        let smoothed = score[i] + 0.35 * (score[prev] + score[next]);
+        if smoothed > best_score && sum_w[i] > 0.01 {
+            best_score = smoothed;
+            best_idx = Some(i);
+        }
+    }
+
+    if let Some(i) = best_idx {
+        let inv = 1.0 / sum_w[i];
+        return Some((
+            (sum_r[i] * inv * 255.0).clamp(0.0, 255.0) as u8,
+            (sum_g[i] * inv * 255.0).clamp(0.0, 255.0) as u8,
+            (sum_b[i] * inv * 255.0).clamp(0.0, 255.0) as u8,
+        ));
+    }
+
+    if fallback_w > 0.5 {
+        let inv = 1.0 / fallback_w;
+        Some((
+            (fallback_r * inv * 255.0).clamp(0.0, 255.0) as u8,
+            (fallback_g * inv * 255.0).clamp(0.0, 255.0) as u8,
+            (fallback_b * inv * 255.0).clamp(0.0, 255.0) as u8,
+        ))
+    } else {
+        None
+    }
 }
 
 fn silent_cmd(prog: &str) -> Command {
@@ -86,9 +191,12 @@ pub fn decode_to_squircle(raw_bytes: &[u8]) -> Option<Arc<AlbumArt>> {
         }
     }
 
+    let seed_rgb = extract_seed_rgb(&rgba);
+
     Some(Arc::new(AlbumArt {
         size: sz,
         premul_rgba: premul,
+        seed_rgb,
     }))
 }
 

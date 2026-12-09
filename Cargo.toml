@@ -1,9 +1,9 @@
 [package]
 name = "arwiland"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "Arwiland - Ultra-Lightweight Universal Dynamic Island & Living Notch (Pure Rust, No GTK4)"
-authors = ["Siti Arwiyah,S. Kom"]
+authors = ["Siti Arwiyah, S.Kom"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -39,6 +39,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",

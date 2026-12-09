@@ -3,14 +3,17 @@ use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, Pixmap,
-    Point, SpreadMode, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::album_art::AlbumArt;
 use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
 use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
+use crate::state::{
+    display_lyric_badge, display_media_title, display_notif_app_name, display_todo_text,
+    is_english, prayer_display_name, resolve_accent_palette, M3Palette, UiTheme, ACCENT_PRESETS,
+};
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HitRect {
@@ -80,6 +83,11 @@ pub enum UiAction {
     SettingYOffset(i32),
     SettingLyricOffset(i32),
     SettingToggleNotif,
+    SettingSelectAccent(usize),
+    SettingSelectTheme(UiTheme),
+    SettingToggleDynamicColor,
+    SettingToggleLanguage,
+    SettingTogglePrayer,
 }
 
 #[derive(Default)]
@@ -1030,7 +1038,7 @@ impl FontEngine {
 }
 
 /// Silky cubic ease-in-out (0..=1 -> 0..=1) with gentle acceleration and deceleration.
-fn ease_in_out(t: f32) -> f32 {
+pub(crate) fn ease_in_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t < 0.5 {
         4.0 * t * t * t
@@ -1039,7 +1047,7 @@ fn ease_in_out(t: f32) -> f32 {
     }
 }
 
-fn alpha_scale(rgba: (u8, u8, u8, u8), mul: f32) -> (u8, u8, u8, u8) {
+pub(crate) fn alpha_scale(rgba: (u8, u8, u8, u8), mul: f32) -> (u8, u8, u8, u8) {
     (
         rgba.0,
         rgba.1,
@@ -1048,14 +1056,14 @@ fn alpha_scale(rgba: (u8, u8, u8, u8), mul: f32) -> (u8, u8, u8, u8) {
     )
 }
 
-fn paint_rgba(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
+pub(crate) fn paint_rgba(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color(Color::from_rgba8(r, g, b, a));
     p.anti_alias = true;
     p
 }
 
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.5 || h <= 0.5 {
         return None;
     }
@@ -1076,7 +1084,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
 }
 
 /// Exact replica of original `cairo_notch_path_at`: smooth concave top ears blending into top edge.
-fn notch_path(x0: f32, w: f32, h: f32, ear_r: f32, bot_r: f32) -> Option<Path> {
+pub(crate) fn notch_path(x0: f32, w: f32, h: f32, ear_r: f32, bot_r: f32) -> Option<Path> {
     let er = ear_r.min(w * 0.16).min(h * 0.45).max(2.0);
     let br = bot_r.min((w - 2.0 * er) * 0.45).min(h * 0.5).max(4.0);
     let k_er = er * 0.5522848;
@@ -1099,7 +1107,7 @@ fn notch_path(x0: f32, w: f32, h: f32, ear_r: f32, bot_r: f32) -> Option<Path> {
 }
 
 /// Vertical mirror of `notch_path` anchored flush to the bottom edge (`base_y`).
-fn bottom_notch_path(x0: f32, base_y: f32, w: f32, h: f32, ear_r: f32, top_r: f32) -> Option<Path> {
+pub(crate) fn bottom_notch_path(x0: f32, base_y: f32, w: f32, h: f32, ear_r: f32, top_r: f32) -> Option<Path> {
     let er = ear_r.min(w * 0.16).min(h * 0.45).max(2.0);
     let tr = top_r.min((w - 2.0 * er) * 0.45).min(h * 0.5).max(4.0);
     let k_er = er * 0.5522848;
@@ -1123,7 +1131,7 @@ fn bottom_notch_path(x0: f32, base_y: f32, w: f32, h: f32, ear_r: f32, top_r: f3
 }
 
 /// Exact bottom-strip silhouette for rows `bar_top..base_y` so expanded content never bleeds over the bottom compact bar.
-fn bottom_compact_strip_path(
+pub(crate) fn bottom_compact_strip_path(
     style: &str,
     x0: f32,
     bar_top: f32,
@@ -1163,7 +1171,7 @@ fn bottom_compact_strip_path(
     }
 }
 
-fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: (u8, u8, u8, u8)) {
     if rgba.3 == 0 {
         return;
     }
@@ -1173,7 +1181,7 @@ fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
     }
 }
 
-fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: (u8, u8, u8, u8)) {
     if rgba.3 == 0 {
         return;
     }
@@ -1183,7 +1191,7 @@ fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: (u8, u8, u8,
     }
 }
 
-fn draw_line(pixmap: &mut Pixmap, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_line(pixmap: &mut Pixmap, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgba: (u8, u8, u8, u8)) {
     if rgba.3 == 0 {
         return;
     }
@@ -1201,7 +1209,7 @@ fn draw_line(pixmap: &mut Pixmap, x1: f32, y1: f32, x2: f32, y2: f32, width: f32
     }
 }
 
-fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgba: (u8, u8, u8, u8)) {
     if rgba.3 == 0 {
         return;
     }
@@ -1216,10 +1224,402 @@ fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgba
 }
 
 // =============================================================================
+// MATERIAL 3 EXPRESSIVE PRIMITIVES + LIGHTWEIGHT TRANSPARENT GLASS
+// =============================================================================
+
+#[inline]
+fn rgba_u8(rgb: (u8, u8, u8), a: u8) -> (u8, u8, u8, u8) {
+    (rgb.0, rgb.1, rgb.2, a)
+}
+
+#[inline]
+fn blend_rgb(base: (u8, u8, u8), over: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    (
+        (base.0 as f32 * inv + over.0 as f32 * t + 0.5).clamp(0.0, 255.0) as u8,
+        (base.1 as f32 * inv + over.1 as f32 * t + 0.5).clamp(0.0, 255.0) as u8,
+        (base.2 as f32 * inv + over.2 as f32 * t + 0.5).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Surface translucency & frosted glass specular tokens for Material 3 vs Material 3 Glass.
+#[derive(Clone, Copy)]
+struct M3GlassTokens {
+    glass: bool,
+    surface_low_a: u8,
+    surface_a: u8,
+    surface_high_a: u8,
+    surface_highest_a: u8,
+    container_a: u8,
+    filled_a: u8,
+}
+
+impl M3GlassTokens {
+    fn from_ctx(ctx: &RuntimeContext) -> Self {
+        if ctx.app_state.resolved_theme() == UiTheme::Material3Glass {
+            Self {
+                glass: true,
+                surface_low_a: 112,
+                surface_a: 126,
+                surface_high_a: 154,
+                surface_highest_a: 178,
+                container_a: 212,
+                filled_a: 238,
+            }
+        } else {
+            Self {
+                glass: false,
+                surface_low_a: 255,
+                surface_a: 255,
+                surface_high_a: 255,
+                surface_highest_a: 255,
+                container_a: 255,
+                filled_a: 255,
+            }
+        }
+    }
+}
+
+/// Fills a borderless Material 3 rounded container card (opaque in Material 3, translucent in Glass).
+#[allow(clippy::too_many_arguments)]
+fn fill_m3_surface_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+    op: f32,
+    _glass: bool,
+    _rim_alpha: u8,
+) {
+    let col = alpha_scale(rgba_u8(rgb, alpha), op);
+    if col.3 == 0 {
+        return;
+    }
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Fills a borderless asymmetric-corner Material 3 grouped row (opaque in Material 3, translucent in Glass).
+#[allow(clippy::too_many_arguments)]
+fn fill_m3_surface_corners(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    corners: (f32, f32, f32, f32),
+    rgb: (u8, u8, u8),
+    alpha: u8,
+    op: f32,
+    _glass: bool,
+    _rim_alpha: u8,
+) {
+    let col = alpha_scale(rgba_u8(rgb, alpha), op);
+    if col.3 == 0 {
+        return;
+    }
+    if let Some(path) = rounded_rect_corners_path(x, y, w, h, corners.0, corners.1, corners.2, corners.3) {
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Shell translucency alpha for Material 3 Glass (pure transparent, zero blur).
+const M3_GLASS_SHELL_ALPHA: u8 = 152;
+
+fn rounded_rect_corners_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+) -> Option<Path> {
+    if w <= 0.5 || h <= 0.5 {
+        return None;
+    }
+    let max_r = (w * 0.5).min(h * 0.5);
+    let tl = tl.clamp(0.0, max_r);
+    let tr = tr.clamp(0.0, max_r);
+    let br = br.clamp(0.0, max_r);
+    let bl = bl.clamp(0.0, max_r);
+    let k = 0.5522848f32;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    pb.cubic_to(x + w - tr + tr * k, y, x + w, y + tr - tr * k, x + w, y + tr);
+    pb.line_to(x + w, y + h - br);
+    pb.cubic_to(x + w, y + h - br + br * k, x + w - br + br * k, y + h, x + w - br, y + h);
+    pb.line_to(x + bl, y + h);
+    pb.cubic_to(x + bl - bl * k, y + h, x, y + h - bl + bl * k, x, y + h - bl);
+    pb.line_to(x, y + tl);
+    pb.cubic_to(x, y + tl - tl * k, x + tl - tl * k, y, x + tl, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_round_rect_corners(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    corners: (f32, f32, f32, f32),
+    rgba: (u8, u8, u8, u8),
+) {
+    if rgba.3 == 0 {
+        return;
+    }
+    if let Some(path) =
+        rounded_rect_corners_path(x, y, w, h, corners.0, corners.1, corners.2, corners.3)
+    {
+        let paint = paint_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Computes Material 3 Expressive grouped-card corner radii `(tl, tr, br, bl)`.
+#[inline]
+fn grouped_corners(idx: usize, total: usize, outer_r: f32, inner_r: f32) -> (f32, f32, f32, f32) {
+    if total <= 1 {
+        (outer_r, outer_r, outer_r, outer_r)
+    } else if idx == 0 {
+        (outer_r, outer_r, inner_r, inner_r)
+    } else if idx + 1 >= total {
+        (inner_r, inner_r, outer_r, outer_r)
+    } else {
+        (inner_r, inner_r, inner_r, inner_r)
+    }
+}
+
+/// Authentic Material 3 Toggle Switch (`36 x 20px` pill with expanding thumb & checkmark).
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_switch(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    on: bool,
+    hovered: bool,
+    m3: &M3Palette,
+    op: f32,
+) {
+    let w = 36.0f32;
+    let h = 20.0f32;
+    let cy = y + h * 0.5;
+    if on {
+        let track = if hovered {
+            blend_rgb(m3.primary, m3.on_surface, 0.10)
+        } else {
+            m3.primary
+        };
+        fill_round_rect(pixmap, x, y, w, h, h * 0.5, alpha_scale(rgba_u8(track, 255), op));
+        let thumb_cx = x + w - 10.0;
+        let thumb_r = if hovered { 7.8 } else { 7.3 };
+        fill_circle(
+            pixmap,
+            thumb_cx,
+            cy,
+            thumb_r,
+            alpha_scale(rgba_u8(m3.on_primary, 255), op),
+        );
+        // Crisp M3 mini checkmark inside active thumb
+        let ck = alpha_scale(rgba_u8(m3.primary, 255), op);
+        draw_line(pixmap, thumb_cx - 3.1, cy + 0.1, thumb_cx - 0.8, cy + 2.4, 1.55, ck);
+        draw_line(pixmap, thumb_cx - 0.8, cy + 2.4, thumb_cx + 3.1, cy - 2.2, 1.55, ck);
+    } else {
+        let track = if hovered {
+            blend_rgb(m3.surface_highest, m3.on_surface, 0.08)
+        } else {
+            m3.surface_highest
+        };
+        fill_round_rect(pixmap, x, y, w, h, h * 0.5, alpha_scale(rgba_u8(track, 255), op));
+        let thumb_cx = x + 10.0;
+        let thumb_r = if hovered { 5.8 } else { 5.2 };
+        let thumb_col = if hovered { m3.on_surface_variant } else { m3.outline };
+        fill_circle(
+            pixmap,
+            thumb_cx,
+            cy,
+            thumb_r,
+            alpha_scale(rgba_u8(thumb_col, 255), op),
+        );
+    }
+}
+
+/// Material 3 Expressive linear progress bar with gap and stop indicator dot.
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_linear_progress(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    frac: f32,
+    active_rgb: (u8, u8, u8),
+    track_rgb: (u8, u8, u8),
+    op: f32,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let r = h * 0.5;
+    let gap = 4.5f32;
+    let active_w = if frac > 0.005 {
+        (w * frac).max(h).min(w)
+    } else {
+        0.0
+    };
+    if active_w > 0.0 {
+        fill_round_rect(pixmap, x, y, active_w, h, r, alpha_scale(rgba_u8(active_rgb, 255), op));
+    }
+    let inactive_x = if active_w > 0.0 {
+        x + active_w + gap
+    } else {
+        x
+    };
+    let inactive_w = (x + w - inactive_x).max(0.0);
+    if inactive_w > h {
+        fill_round_rect(
+            pixmap,
+            inactive_x,
+            y,
+            inactive_w,
+            h,
+            r,
+            alpha_scale(rgba_u8(track_rgb, 255), op),
+        );
+    }
+    // Signature M3 stop indicator dot at right end when not 100%
+    if frac < 0.965 {
+        fill_circle(
+            pixmap,
+            x + w - r,
+            y + r,
+            (h * 0.34).max(1.6),
+            alpha_scale(rgba_u8(active_rgb, 200), op),
+        );
+    }
+}
+
+/// Signature ArchiveTune / Material 3 Expressive Wavy Seek Bar with vertical pill thumb & stop dot.
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_wavy_seekbar(
+    pixmap: &mut Pixmap,
+    x: f32,
+    cy: f32,
+    w: f32,
+    frac: f32,
+    wave_amp_norm: f32,
+    wave_phase: f32,
+    dragging: bool,
+    m3: &M3Palette,
+    op: f32,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let track_h = if dragging { 5.0 } else { 3.6 };
+    let thumb_w = if dragging { 5.2 } else { 4.2 };
+    let thumb_h = if dragging { 18.5 } else { 15.5 };
+    let gap = 5.5f32;
+
+    let knob_x = (x + w * frac).clamp(x + thumb_w * 0.5, x + w - thumb_w * 0.5);
+
+    // 1. Inactive right track + M3 stop indicator dot
+    let right_x = knob_x + thumb_w * 0.5 + gap;
+    let right_w = (x + w - right_x).max(0.0);
+    if right_w > 2.0 {
+        fill_round_rect(
+            pixmap,
+            right_x,
+            cy - track_h * 0.5,
+            right_w,
+            track_h,
+            track_h * 0.5,
+            alpha_scale(rgba_u8(m3.surface_highest, 255), op),
+        );
+    }
+    if frac < 0.97 {
+        fill_circle(
+            pixmap,
+            x + w - track_h * 0.5,
+            cy,
+            1.8,
+            alpha_scale(rgba_u8(m3.primary, 195), op),
+        );
+    }
+
+    // 2. Active left track: smooth flowing sine wave when playing, straight pill when paused/dragging
+    let active_end = (knob_x - thumb_w * 0.5 - gap).max(x);
+    let active_len = active_end - x;
+    if active_len > 2.0 {
+        let amp = (wave_amp_norm.clamp(0.0, 1.0)) * 2.55;
+        if amp > 0.08 && active_len > 10.0 {
+            let mut pb = PathBuilder::new();
+            let wavelength = 21.0f32;
+            let k = (2.0 * PI) / wavelength;
+            let step = 2.5f32;
+            let steps = ((active_len / step).ceil() as usize).max(2);
+            for i in 0..=steps {
+                let t = (i as f32 / steps as f32).min(1.0);
+                let dx = t * active_len;
+                // Smooth envelope tapering at both ends so caps align neatly with centerline
+                let env_l = (dx / 8.0).min(1.0);
+                let env_r = ((active_len - dx) / 8.0).min(1.0);
+                let env = env_l.min(env_r);
+                let y = cy + (dx * k + wave_phase * 0.75).sin() * amp * env;
+                if i == 0 {
+                    pb.move_to(x + dx, y);
+                } else {
+                    pb.line_to(x + dx, y);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                let col = alpha_scale(rgba_u8(m3.primary, 252), op);
+                let paint = paint_rgba(col.0, col.1, col.2, col.3);
+                let stroke = Stroke {
+                    width: track_h,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        } else {
+            fill_round_rect(
+                pixmap,
+                x,
+                cy - track_h * 0.5,
+                active_len,
+                track_h,
+                track_h * 0.5,
+                alpha_scale(rgba_u8(m3.primary, 252), op),
+            );
+        }
+    }
+
+    // 3. M3 Expressive Vertical Pill Thumb
+    fill_round_rect(
+        pixmap,
+        knob_x - thumb_w * 0.5,
+        cy - thumb_h * 0.5,
+        thumb_w,
+        thumb_h,
+        thumb_w * 0.5,
+        alpha_scale(rgba_u8(m3.primary, 255), op),
+    );
+}
+
+// =============================================================================
 // CRISP VECTOR ICONS
 // =============================================================================
 
-fn draw_music_note_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_music_note_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32, rgba: (u8, u8, u8, u8)) {
     fill_circle(pixmap, cx - 2.6 * scale, cy + 3.0 * scale, 2.2 * scale, rgba);
     fill_circle(pixmap, cx + 3.0 * scale, cy + 2.0 * scale, 2.2 * scale, rgba);
     draw_line(
@@ -1251,7 +1651,7 @@ fn draw_music_note_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32, rgba:
     );
 }
 
-fn draw_tab_icon(pixmap: &mut Pixmap, idx: usize, cx: f32, cy: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_tab_icon(pixmap: &mut Pixmap, idx: usize, cx: f32, cy: f32, rgba: (u8, u8, u8, u8)) {
     match idx {
         0 => draw_music_note_icon(pixmap, cx, cy, 1.0, rgba),
         1 => {
@@ -1290,7 +1690,7 @@ fn draw_tab_icon(pixmap: &mut Pixmap, idx: usize, cx: f32, cy: f32, rgba: (u8, u
     }
 }
 
-fn draw_header_action_icon(pixmap: &mut Pixmap, kind: u8, cx: f32, cy: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_header_action_icon(pixmap: &mut Pixmap, kind: u8, cx: f32, cy: f32, rgba: (u8, u8, u8, u8)) {
     match kind {
         0 => {
             stroke_circle(pixmap, cx, cy + 0.6, 4.1, 1.45, rgba);
@@ -1322,7 +1722,7 @@ fn draw_header_action_icon(pixmap: &mut Pixmap, kind: u8, cx: f32, cy: f32, rgba
     }
 }
 
-fn draw_play_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_play_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
     let half = size * 0.5;
     let mut pb = PathBuilder::new();
     pb.move_to(cx - half * 0.65, cy - half);
@@ -1335,14 +1735,14 @@ fn draw_play_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u
     }
 }
 
-fn draw_pause_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_pause_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
     let bw = (size * 0.28).max(2.2);
     let gap = size * 0.24;
     fill_round_rect(pixmap, cx - gap * 0.5 - bw, cy - size * 0.5, bw, size, 1.1, rgba);
     fill_round_rect(pixmap, cx + gap * 0.5, cy - size * 0.5, bw, size, 1.1, rgba);
 }
 
-fn draw_prev_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_prev_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
     let half = size * 0.5;
     fill_round_rect(pixmap, cx - half, cy - half * 0.85, 2.0, half * 1.7, 1.0, rgba);
     let mut pb = PathBuilder::new();
@@ -1356,7 +1756,7 @@ fn draw_prev_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u
     }
 }
 
-fn draw_next_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
+pub(crate) fn draw_next_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u8, u8, u8)) {
     let half = size * 0.5;
     fill_round_rect(pixmap, cx + half - 2.0, cy - half * 0.85, 2.0, half * 1.7, 1.0, rgba);
     let mut pb = PathBuilder::new();
@@ -1370,7 +1770,7 @@ fn draw_next_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, rgba: (u8, u
     }
 }
 
-fn draw_notif_category_icon(
+pub(crate) fn draw_notif_category_icon(
     pixmap: &mut Pixmap,
     fonts: &mut FontEngine,
     notif: &IslandNotification,
@@ -1416,9 +1816,12 @@ fn draw_notif_category_icon(
             pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
     } else if app_l.contains("baterai")
+        || app_l.contains("battery")
         || app_l.contains("daya")
         || app_l.contains("power")
         || sum_l.contains("baterai")
+        || sum_l.contains("battery")
+        || sum_l.contains("power")
     {
         let mut pb = PathBuilder::new();
         pb.move_to(cx + 1.2, cy - 7.5);
@@ -1437,7 +1840,7 @@ fn draw_notif_category_icon(
     }
 }
 
-fn format_sec_short(sec: f64) -> String {
+pub(crate) fn format_sec_short(sec: f64) -> String {
     let total = sec.max(0.0).round() as u64;
     format!("{}:{:02}", total / 60, total % 60)
 }
@@ -1452,8 +1855,12 @@ pub fn render_island(
     ctx: &RuntimeContext,
     hitmap: &mut UiHitMap,
 ) -> u16 {
+    if ctx.app_state.resolved_theme() == UiTheme::Classic {
+        return crate::ui_classic::render_island_classic(pixmap, fonts, ctx, hitmap);
+    }
+
     hitmap.clear();
-    pixmap.fill(Color::TRANSPARENT);
+    pixmap.data_mut().fill(0);
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
@@ -1466,35 +1873,38 @@ pub fn render_island(
     hitmap.pill = HitRect::new(x0, y0, w, h);
 
     let style = ctx.app_state.island_style.as_str();
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
     let exp_h = ctx.expanded_target_h.max(160.0) as f32;
     let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
     let ear_r = 14.0;
     let shape_r = if style == "notch" {
-        17.5 + raw_prog * 6.5
+        18.0 + raw_prog * 8.0
     } else if style == "dock" {
-        10.0 + raw_prog * 4.0
+        12.0 + raw_prog * 6.0
     } else {
-        19.0 + raw_prog * 7.0
+        19.0 + raw_prog * 9.0
     };
+    let shell_alpha = if gt.glass { M3_GLASS_SHELL_ALPHA } else { 255 };
     let bg_rgba = match style {
-        "notch" => (6, 6, 10, 255),
-        "dock" => (8, 8, 12, 255),
-        _ => (7, 7, 11, 255),
+        "notch" => rgba_u8(m3.shell, shell_alpha),
+        "dock" => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.25), shell_alpha),
+        _ => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.18), shell_alpha),
     };
 
-    // 1. Exact Borderless Deep-Black Silhouette (`notch` / `dock` / `pill`), top or bottom anchored
-    if style == "notch" {
-        let maybe_path = if is_bottom {
+    // 1. Material 3 Harmonized Silhouette (`notch` / `dock` / `pill`) — Opaque or Lightweight Transparent
+    let shell_path = if style == "notch" {
+        if is_bottom {
             bottom_notch_path(x0, ch, w, h - 1.0, ear_r, shape_r)
         } else {
             notch_path(x0, w, h - 1.0, ear_r, shape_r)
-        };
-        if let Some(path) = maybe_path {
-            let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
-            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
     } else {
-        fill_round_rect(pixmap, x0, y0 + 1.0, w, h - 2.0, shape_r, bg_rgba);
+        rounded_rect_path(x0, y0 + 1.0, w, h - 2.0, shape_r)
+    };
+    if let Some(ref path) = shell_path {
+        let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
+        pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
     let pad_x = if style == "notch" { 22.0 } else { 16.0 };
@@ -1532,6 +1942,9 @@ pub fn render_island(
     };
 
     if body_opacity > 0.02 && h > COMPACT_H as f32 + 24.0 {
+        let row_bytes = pixmap.width() as usize * 4;
+        let bar_top_u = (bar_y.floor().max(0.0) as usize).min(pixmap.height() as usize);
+
         let slide_y = (1.0 - raw_prog) * 6.0;
         let body_x = x0 + 20.0;
         let body_w = (w - 40.0).max(120.0);
@@ -1556,15 +1969,13 @@ pub fn render_island(
             body_opacity,
         );
 
-        let row_bytes = pixmap.width() as usize * 4;
         if is_bottom {
             // Strictly clear any overflow pixels above the active top edge during collapse
             let cut_y = (y0.ceil().max(0.0) as usize).min(pixmap.height() as usize);
             if cut_y > 0 {
                 pixmap.data_mut()[..cut_y * row_bytes].fill(0);
             }
-            // Repaint clean bottom strip behind the bottom compact bar so body never bleeds into it
-            let bar_top_u = (bar_y.floor().max(0.0) as usize).min(pixmap.height() as usize);
+            // Restore clean bottom strip behind the bottom compact bar so body never bleeds into it
             if bar_top_u < pixmap.height() as usize {
                 pixmap.data_mut()[bar_top_u * row_bytes..].fill(0);
                 if let Some(strip) =
@@ -1600,48 +2011,42 @@ fn draw_compact_top_bar(
 ) {
     let center_y = bar_y + COMPACT_H as f32 * 0.5;
     let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
-    let (ar, ag, ab) = ctx.lyric_accent_rgb;
-    let acc_r = (ar * 255.0) as u8;
-    let acc_g = (ag * 255.0) as u8;
-    let acc_b = (ab * 255.0) as u8;
+    let m3 = ctx.active_m3_palette();
 
     let mut left_cursor = inner_left;
 
     if is_playing {
-        let bar_w = 2.4f32;
-        let gap = 2.1f32;
+        let bar_w = 2.6f32;
+        let gap = 2.0f32;
         for i in 0..3 {
             let phase_off = i as f64 * 1.35;
             let amp = ((ctx.wave_phase + phase_off).sin() * 0.5 + 0.5).clamp(0.18, 1.0) as f32;
-            let bh = 4.2 + amp * 10.0;
+            let bh = 4.2 + amp * 10.2;
             let bx = left_cursor + i as f32 * (bar_w + gap);
             let by = center_y - bh * 0.5;
             let col = if i == 1 {
-                (acc_r, acc_g, acc_b, 250)
+                rgba_u8(m3.primary, 252)
+            } else if i == 2 {
+                rgba_u8(m3.tertiary, 232)
             } else {
-                (
-                    ((ar * 0.85 + 0.15) * 255.0) as u8,
-                    ((ag * 0.85 + 0.15) * 255.0) as u8,
-                    ((ab * 0.85 + 0.15) * 255.0) as u8,
-                    220,
-                )
+                rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.20), 230)
             };
-            fill_round_rect(pixmap, bx, by, bar_w, bh, 1.2, col);
+            fill_round_rect(pixmap, bx, by, bar_w, bh, 1.3, col);
         }
-        left_cursor += 3.0 * (bar_w + gap) + 6.0;
+        left_cursor += 3.0 * (bar_w + gap) + 6.5;
     } else {
         let dot_col = if ctx.pomo_running {
             if ctx.pomo_break_mode {
-                (251, 191, 36, 250)
+                rgba_u8(m3.tertiary, 252)
             } else {
-                (52, 211, 153, 250)
+                rgba_u8(m3.primary, 252)
             }
         } else if ctx.unread_notif_count > 0 {
-            (52, 211, 153, 242)
+            rgba_u8(m3.primary, 245)
         } else {
-            (130, 140, 248, 224)
+            rgba_u8(m3.primary, 210)
         };
-        fill_circle(pixmap, left_cursor + 4.0, center_y, 3.2, dot_col);
+        fill_circle(pixmap, left_cursor + 4.0, center_y, 3.3, dot_col);
         left_cursor += 13.0;
     }
 
@@ -1649,13 +2054,13 @@ fn draw_compact_top_bar(
         let m = ctx.pomo_remaining_secs / 60;
         let s = ctx.pomo_remaining_secs % 60;
         let col = if ctx.pomo_break_mode {
-            (253, 224, 71, 255)
+            rgba_u8(m3.tertiary, 255)
         } else {
-            (52, 211, 153, 255)
+            rgba_u8(m3.primary, 255)
         };
         (format!("{:02}:{:02}", m, s), col)
     } else {
-        (ctx.clock_str.clone(), (247, 250, 255, 248))
+        (ctx.clock_str.clone(), rgba_u8(m3.on_surface, 250))
     };
 
     let tw = fonts.draw_text_centered_y(
@@ -1672,19 +2077,27 @@ fn draw_compact_top_bar(
 
     if ctx.unread_notif_count > 0 {
         let b_txt = ctx.unread_notif_count.min(99).to_string();
-        let bw = fonts.measure_width(&b_txt, 10.5, true);
-        let pill_w = (bw + 10.0).max(16.0);
-        let pill_h = 16.0;
+        let bw = fonts.measure_width(&b_txt, 10.4, true);
+        let pill_w = (bw + 11.0).max(17.0);
+        let pill_h = 16.5;
         let py = center_y - pill_h * 0.5;
-        fill_round_rect(pixmap, left_cursor, py, pill_w, pill_h, 8.0, (16, 185, 129, 68));
+        fill_round_rect(
+            pixmap,
+            left_cursor,
+            py,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            rgba_u8(m3.primary_container, 255),
+        );
         fonts.draw_text_centered_y(
             pixmap,
             left_cursor + (pill_w - bw) * 0.5,
             center_y,
             &b_txt,
-            10.5,
+            10.4,
             true,
-            (64, 235, 173, 252),
+            rgba_u8(m3.on_primary_container, 255),
             None,
         );
         left_cursor += pill_w + 8.0;
@@ -1700,6 +2113,8 @@ fn draw_compact_top_bar(
 
     if has_expanded_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
+            let en = is_english(&ctx.app_state.language);
+            let app_disp = display_notif_app_name(&notif.app_name, en);
             let (nr, ng, nb) = notif.accent_rgb();
             let t_in = ctx.notif_anim_prog.clamp(0.0, 1.0) as f32;
             let ease_in = ease_in_out(t_in);
@@ -1707,9 +2122,9 @@ fn draw_compact_top_bar(
             let slide_y = (1.0 - ease_in) * 10.0;
 
             let pill_txt = if notif.body.is_empty() {
-                format!("{} • {}", notif.app_name.to_uppercase(), notif.summary)
+                format!("{} • {}", app_disp.to_uppercase(), notif.summary)
             } else {
-                format!("{} • {} — {}", notif.app_name.to_uppercase(), notif.summary, notif.body)
+                format!("{} • {} — {}", app_disp.to_uppercase(), notif.summary, notif.body)
             };
             let sw = fonts.measure_width(&pill_txt, 11.8, true);
             let pill_pad_l = 18.0;
@@ -1719,7 +2134,6 @@ fn draw_compact_top_bar(
             let pill_h = 22.0;
             let pill_y = center_y - pill_h * 0.5 + slide_y;
 
-            // Translucent tinted accent pill + glowing indicator dot
             fill_round_rect(
                 pixmap,
                 pill_x,
@@ -1731,7 +2145,7 @@ fn draw_compact_top_bar(
                     (nr * 255.0) as u8,
                     (ng * 255.0) as u8,
                     (nb * 255.0) as u8,
-                    (46.0 * vis) as u8,
+                    (52.0 * vis) as u8,
                 ),
             );
             fill_circle(
@@ -1770,9 +2184,10 @@ fn draw_compact_top_bar(
             let by = fonts.centered_baseline(center_y + slide_y, 11.8, true);
             fonts.draw_text_clipped(pixmap, sx, by, &pill_txt, 11.8, true, col, Some(txt_clip));
         }
+    } else if is_playing && ctx.expanded && ctx.active_tab == ActiveTab::Media {
+        // Expanded on Media tab: keep top-right notch clean so lyrics/track info only appear inside the Media card
     } else if is_playing && !ctx.cur_lyric.is_empty() {
         let t = ctx.lyric_anim_prog.clamp(0.0, 1.0) as f32;
-        // Fast ease-out in compact notch so lyrics appear immediately on-beat with zero delay
         let ease = 1.0 - (1.0 - t).powi(3);
         let char_len = ctx.cur_lyric.chars().count();
         let lyr_size = if char_len > 58 {
@@ -1787,7 +2202,6 @@ fn draw_compact_top_bar(
         let baseline = rest_baseline + slide_in_y;
         let lyric_style = ctx.app_state.lyric_style.as_str();
 
-        // Outgoing previous lyric line glides smoothly UP & fades out inside compact notch
         if t < 0.99 && !ctx.prev_lyric.is_empty() && ctx.prev_lyric != "●  ●  ●" {
             let prev_w = fonts.measure_width(&ctx.prev_lyric, lyr_size, true);
             let prev_x = (inner_right - 3.0 - prev_w).max(left_cursor);
@@ -1800,7 +2214,7 @@ fn draw_compact_top_bar(
                 &ctx.prev_lyric,
                 lyr_size,
                 true,
-                (220, 228, 245, prev_a),
+                rgba_u8(m3.on_surface_variant, prev_a),
                 Some(lyric_clip),
             );
         }
@@ -1813,9 +2227,9 @@ fn draw_compact_top_bar(
                 let active = i <= ctx.active_word_idx;
                 let r = if active { 3.5 } else { 2.8 };
                 let col = if active {
-                    (250, 252, 255, (245.0 * ease) as u8)
+                    rgba_u8(m3.primary, (248.0 * ease) as u8)
                 } else {
-                    (132, 140, 155, (110.0 * ease) as u8)
+                    rgba_u8(m3.on_surface_variant, (115.0 * ease) as u8)
                 };
                 fill_circle(pixmap, dx, center_y + slide_in_y, r, col);
             }
@@ -1847,21 +2261,16 @@ fn draw_compact_top_bar(
                 (inner_right - 3.0 - total_w).max(left_cursor)
             };
 
-            let hi_col = (
-                ((ar * 0.35 + 0.65).min(1.0) * 255.0) as u8,
-                ((ag * 0.35 + 0.65).min(1.0) * 255.0) as u8,
-                ((ab * 0.35 + 0.65).min(1.0) * 255.0) as u8,
-                (255.0 * ease) as u8,
-            );
+            let hi_col = rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.30), (255.0 * ease) as u8);
 
             for (idx, ww, rel_x) in word_pos {
                 let text = &ctx.lyric_words[idx].text;
                 let wx = base_x + rel_x;
                 if idx < ctx.active_word_idx {
                     let col = if lyric_style == "cinema_glow" {
-                        (200, 210, 232, (145.0 * ease) as u8)
+                        rgba_u8(m3.on_surface_variant, (155.0 * ease) as u8)
                     } else {
-                        (245, 250, 255, (242.0 * ease) as u8)
+                        rgba_u8(m3.on_surface, (245.0 * ease) as u8)
                     };
                     fonts.draw_text_clipped(pixmap, wx, baseline, text, lyr_size, true, col, Some(lyric_clip));
                 } else if idx == ctx.active_word_idx {
@@ -1872,8 +2281,8 @@ fn draw_compact_top_bar(
                     };
                     let wy = baseline + bounce;
                     if lyric_style == "cinema_glow" {
-                        let gx0 = (wx - 4.0).max(lyric_clip.x);
-                        let gx1 = (wx + ww + 4.0).min(lyric_clip.x + lyric_clip.w);
+                        let gx0 = (wx - 5.0).max(lyric_clip.x);
+                        let gx1 = (wx + ww + 5.0).min(lyric_clip.x + lyric_clip.w);
                         if gx1 > gx0 {
                             fill_round_rect(
                                 pixmap,
@@ -1882,7 +2291,7 @@ fn draw_compact_top_bar(
                                 gx1 - gx0,
                                 18.0,
                                 9.0,
-                                (acc_r, acc_g, acc_b, (42.0 * ease) as u8),
+                                rgba_u8(m3.primary_container, (215.0 * ease) as u8),
                             );
                         }
                     }
@@ -1893,7 +2302,7 @@ fn draw_compact_top_bar(
                         text,
                         lyr_size,
                         true,
-                        (188, 200, 232, (132.0 * ease) as u8),
+                        rgba_u8(m3.on_surface_variant, (140.0 * ease) as u8),
                         Some(lyric_clip),
                     );
                     let fill_w = if lyric_style == "cinema_glow" {
@@ -1907,9 +2316,14 @@ fn draw_compact_top_bar(
                         (wx + fill_w).min(lyric_clip.x + lyric_clip.w) - wx.max(lyric_clip.x),
                         lyric_clip.h,
                     );
-                    fonts.draw_text_clipped(pixmap, wx, wy, text, lyr_size, true, hi_col, Some(word_clip));
+                    let fg_hi = if lyric_style == "cinema_glow" {
+                        rgba_u8(m3.on_primary_container, (255.0 * ease) as u8)
+                    } else {
+                        hi_col
+                    };
+                    fonts.draw_text_clipped(pixmap, wx, wy, text, lyr_size, true, fg_hi, Some(word_clip));
                 } else {
-                    let dim_a = if lyric_style == "cinema_glow" { 82.0 } else { 118.0 };
+                    let dim_a = if lyric_style == "cinema_glow" { 90.0 } else { 128.0 };
                     fonts.draw_text_clipped(
                         pixmap,
                         wx,
@@ -1917,7 +2331,7 @@ fn draw_compact_top_bar(
                         text,
                         lyr_size,
                         true,
-                        (188, 201, 235, (dim_a * ease) as u8),
+                        rgba_u8(m3.on_surface_variant, (dim_a * ease) as u8),
                         Some(lyric_clip),
                     );
                 }
@@ -1938,31 +2352,18 @@ fn draw_compact_top_bar(
                 &ctx.cur_lyric,
                 lyr_size,
                 true,
-                (194, 206, 240, (124.0 * ease) as u8),
+                rgba_u8(m3.on_surface, (250.0 * ease) as u8),
                 Some(lyric_clip),
-            );
-            let sweep_w = (cw_f * (0.12 + 0.88 * ctx.lyric_line_prog as f32)).clamp(0.0, cw_f) + 1.5;
-            let sweep_x0 = base_x.max(lyric_clip.x);
-            let sweep_clip = HitRect::new(
-                sweep_x0,
-                lyric_clip.y,
-                (base_x + sweep_w).min(lyric_clip.x + lyric_clip.w) - sweep_x0,
-                lyric_clip.h,
-            );
-            fonts.draw_text_clipped(
-                pixmap,
-                base_x,
-                baseline,
-                &ctx.cur_lyric,
-                lyr_size,
-                true,
-                (250, 252, 255, (250.0 * ease) as u8),
-                Some(sweep_clip),
             );
         }
     } else {
+        let en = is_english(&ctx.app_state.language);
         let info = if is_playing {
-            format!("{} — {}", ctx.cached_media.title, ctx.cached_media.artist)
+            format!(
+                "{} — {}",
+                display_media_title(&ctx.cached_media.title, en),
+                ctx.cached_media.artist
+            )
         } else {
             ctx.next_prayer_summary.clone()
         };
@@ -1977,7 +2378,7 @@ fn draw_compact_top_bar(
             &truncated,
             12.6,
             false,
-            (218, 226, 244, 228),
+            rgba_u8(m3.on_surface_variant, 238),
             Some(lyric_clip),
         );
     }
@@ -1995,28 +2396,33 @@ fn draw_volume_osd(
     h: f32,
 ) {
     let muted = ctx.cur_volume_muted || ctx.cur_volume_pct == 0;
-    let (vr, vg, vb) = if muted {
-        (245u8, 64u8, 94u8)
+    let m3 = ctx.active_m3_palette();
+    let (accent_rgb, badge_bg, icon_rgb) = if muted {
+        (m3.error, m3.error_container, m3.on_error_container)
     } else {
-        (56u8, 189u8, 248u8)
+        (m3.primary, m3.primary_container, m3.on_primary_container)
     };
     let ease = (1.0 - (1.0 - ctx.vol_osd_anim_prog.clamp(0.0, 1.0)).powi(3)) as f32;
     let cy = y0 + h * 0.5;
 
-    let badge_sz = 30.0;
+    // M3 Expressive tonal squircle mute button
+    let badge_sz = 32.0;
     let badge_x = inner_left;
     let badge_y = cy - badge_sz * 0.5;
-    fill_round_rect(pixmap, badge_x, badge_y, badge_sz, badge_sz, 9.5, (vr, vg, vb, (56.0 * ease) as u8));
+    fill_round_rect(
+        pixmap,
+        badge_x,
+        badge_y,
+        badge_sz,
+        badge_sz,
+        12.0,
+        alpha_scale(rgba_u8(badge_bg, 255), ease),
+    );
     hitmap.push(HitRect::new(badge_x, badge_y, badge_sz, badge_sz), UiAction::VolMute);
 
     let scx = badge_x + badge_sz * 0.5;
     let scy = cy;
-    let icon_col = (
-        ((vr as f32 * 0.25 + 191.0).min(255.0)) as u8,
-        ((vg as f32 * 0.25 + 191.0).min(255.0)) as u8,
-        ((vb as f32 * 0.25 + 191.0).min(255.0)) as u8,
-        (250.0 * ease) as u8,
-    );
+    let icon_col = alpha_scale(rgba_u8(icon_rgb, 255), ease);
     let mut pb = PathBuilder::new();
     pb.move_to(scx - 6.5, scy - 2.4);
     pb.line_to(scx - 3.2, scy - 2.4);
@@ -2030,8 +2436,8 @@ fn draw_volume_osd(
         pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
     if muted {
-        draw_line(pixmap, scx + 3.0, scy - 3.0, scx + 7.5, scy + 3.0, 1.7, (255, 115, 140, (250.0 * ease) as u8));
-        draw_line(pixmap, scx + 7.5, scy - 3.0, scx + 3.0, scy + 3.0, 1.7, (255, 115, 140, (250.0 * ease) as u8));
+        draw_line(pixmap, scx + 3.0, scy - 3.0, scx + 7.5, scy + 3.0, 1.7, icon_col);
+        draw_line(pixmap, scx + 7.5, scy - 3.0, scx + 3.0, scy + 3.0, 1.7, icon_col);
     } else {
         let mut wp = PathBuilder::new();
         wp.move_to(scx + 3.2, scy - 2.8);
@@ -2045,38 +2451,86 @@ fn draw_volume_osd(
         }
     }
 
+    let en = is_english(&ctx.app_state.language);
     let pct_str = if muted {
-        "Bisu".to_string()
+        if en { "Muted".to_string() } else { "Bisu".to_string() }
     } else {
         format!("{}%", ctx.disp_volume_pct.round() as u32)
     };
     let pw = fonts.measure_width(&pct_str, 13.4, true);
-    let pct_col = if muted {
-        (255, 115, 140, (245.0 * ease) as u8)
-    } else {
-        (245, 250, 255, (245.0 * ease) as u8)
-    };
+    let pct_col = alpha_scale(
+        rgba_u8(if muted { m3.error } else { m3.on_surface }, 252),
+        ease,
+    );
     fonts.draw_text_centered_y(pixmap, inner_right - pw - 2.0, cy, &pct_str, 13.4, true, pct_col, None);
 
+    // M3 Expressive Thick Slider with gap, vertical pill handle & stop indicator dot
     let slider_left = badge_x + badge_sz + 12.0;
     let slider_right = (inner_right - 48.0).max(slider_left + 60.0);
     let slider_w = slider_right - slider_left;
-    let track_h = if ctx.vol_osd_dragging { 7.8 } else { 6.2 };
+    let track_h = if ctx.vol_osd_dragging { 12.0 } else { 10.0 };
     let track_y = cy - track_h * 0.5;
-    let bar_hit = HitRect::new(slider_left, cy - 14.0, slider_w, 28.0);
+    let thumb_w = if ctx.vol_osd_dragging { 5.2 } else { 4.4 };
+    let thumb_h = if ctx.vol_osd_dragging { 22.5 } else { 20.0 };
+    let gap = 5.0f32;
+    let bar_hit = HitRect::new(slider_left, cy - 15.0, slider_w, 30.0);
     hitmap.vol_bar = bar_hit;
     hitmap.push(bar_hit, UiAction::VolBar);
 
-    fill_round_rect(pixmap, slider_left, track_y, slider_w, track_h, track_h * 0.5, (255, 255, 255, (36.0 * ease) as u8));
     let frac = if muted { 0.0 } else { (ctx.disp_volume_pct as f32 / 100.0).clamp(0.0, 1.0) };
-    if frac > 0.005 {
-        let fill_w = (slider_w * frac).max(track_h);
-        fill_round_rect(pixmap, slider_left, track_y, fill_w, track_h, track_h * 0.5, (vr, vg, vb, (245.0 * ease) as u8));
+    let thumb_x = (slider_left + slider_w * frac).clamp(slider_left + thumb_w * 0.5, slider_right - thumb_w * 0.5);
+
+    // Active left track (outer rounded pill, inner subtle radius)
+    let act_w = (thumb_x - thumb_w * 0.5 - gap - slider_left).max(0.0);
+    if act_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            slider_left,
+            track_y,
+            act_w,
+            track_h,
+            (r_out, 3.0, 3.0, r_out),
+            alpha_scale(rgba_u8(accent_rgb, 255), ease),
+        );
     }
-    let thumb_x = slider_left + slider_w * frac;
-    let knob_r = if ctx.vol_osd_dragging { 7.2 } else { 5.8 };
-    fill_circle(pixmap, thumb_x, cy, knob_r, (252, 252, 255, (250.0 * ease) as u8));
-    fill_circle(pixmap, thumb_x, cy, 2.3, (vr, vg, vb, (242.0 * ease) as u8));
+
+    // Inactive right track
+    let inact_x = thumb_x + thumb_w * 0.5 + gap;
+    let inact_w = (slider_right - inact_x).max(0.0);
+    if inact_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            inact_x,
+            track_y,
+            inact_w,
+            track_h,
+            (3.0, r_out, r_out, 3.0),
+            alpha_scale(rgba_u8(m3.surface_highest, 255), ease),
+        );
+    }
+    // M3 stop indicator dot
+    if frac < 0.96 {
+        fill_circle(
+            pixmap,
+            slider_right - track_h * 0.5,
+            cy,
+            2.1,
+            alpha_scale(rgba_u8(accent_rgb, 210), ease),
+        );
+    }
+
+    // M3 vertical pill handle
+    fill_round_rect(
+        pixmap,
+        thumb_x - thumb_w * 0.5,
+        cy - thumb_h * 0.5,
+        thumb_w,
+        thumb_h,
+        thumb_w * 0.5,
+        alpha_scale(rgba_u8(accent_rgb, 255), ease),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2090,6 +2544,7 @@ fn draw_live_notification_toast(
     y0: f32,
     h: f32,
 ) {
+    let m3 = ctx.active_m3_palette();
     let (nr, ng, nb) = notif.accent_rgb();
     let ease = ease_in_out(ctx.notif_anim_prog as f32).clamp(0.0, 1.0);
     let slide_y = 0.0f32;
@@ -2103,8 +2558,8 @@ fn draw_live_notification_toast(
         badge_y,
         badge_sz,
         badge_sz,
-        11.0,
-        ((nr * 255.0) as u8, (ng * 255.0) as u8, (nb * 255.0) as u8, (62.0 * ease) as u8),
+        13.0,
+        ((nr * 255.0) as u8, (ng * 255.0) as u8, (nb * 255.0) as u8, (64.0 * ease) as u8),
     );
     draw_notif_category_icon(
         pixmap,
@@ -2118,15 +2573,21 @@ fn draw_live_notification_toast(
 
     let text_left = badge_x + badge_sz + 12.0;
     let text_w = (inner_right - text_left).max(40.0);
-    let top_cy = (badge_y + 7.0).max(y0 + 14.0);
+    let top_cy = (badge_y + 7.0).max(y0 + 13.0);
 
-    let prefix = if notif.urgency >= 2 { "PENTING • " } else { "" };
-    let tag = format!("{}{} • {}", prefix, notif.app_name.to_uppercase(), notif.timestamp_str);
+    let en = is_english(&ctx.app_state.language);
+    let prefix = if notif.urgency >= 2 {
+        if en { "URGENT • " } else { "PENTING • " }
+    } else {
+        ""
+    };
+    let app_disp = display_notif_app_name(&notif.app_name, en);
+    let tag = format!("{}{} • {}", prefix, app_disp.to_uppercase(), notif.timestamp_str);
     let tag_col = (
-        ((nr * 0.28 + 0.72).min(1.0) * 255.0) as u8,
-        ((ng * 0.28 + 0.72).min(1.0) * 255.0) as u8,
-        ((nb * 0.28 + 0.72).min(1.0) * 255.0) as u8,
-        (245.0 * ease) as u8,
+        ((nr * 0.30 + 0.70).min(1.0) * 255.0) as u8,
+        ((ng * 0.30 + 0.70).min(1.0) * 255.0) as u8,
+        ((nb * 0.30 + 0.70).min(1.0) * 255.0) as u8,
+        (248.0 * ease) as u8,
     );
     fonts.draw_text_centered_y(pixmap, text_left, top_cy, &tag, 10.6, true, tag_col, Some(text_w));
 
@@ -2135,11 +2596,11 @@ fn draw_live_notification_toast(
         fonts.draw_text_centered_y(
             pixmap,
             text_left,
-            top_cy + 16.0,
+            top_cy + 15.5,
             &notif.summary,
             13.2,
             true,
-            (250, 252, 255, (250.0 * ease) as u8),
+            alpha_scale(rgba_u8(m3.on_surface, 252), ease),
             Some(text_w),
         );
         let bw = fonts.measure_width(&notif.body, 12.0, false);
@@ -2153,8 +2614,8 @@ fn draw_live_notification_toast(
         } else {
             text_left
         };
-        let body_clip = HitRect::new(text_left, top_cy + 22.0, text_w, 22.0);
-        let by = fonts.centered_baseline(top_cy + 32.0, 12.0, false);
+        let body_clip = HitRect::new(text_left, top_cy + 21.0, text_w, 22.0);
+        let by = fonts.centered_baseline(top_cy + 31.0, 12.0, false);
         fonts.draw_text_clipped(
             pixmap,
             scroll_x,
@@ -2162,18 +2623,18 @@ fn draw_live_notification_toast(
             &notif.body,
             12.0,
             false,
-            (214, 220, 235, (235.0 * ease) as u8),
+            alpha_scale(rgba_u8(m3.on_surface_variant, 240), ease),
             Some(body_clip),
         );
     } else {
         fonts.draw_text_centered_y(
             pixmap,
             text_left,
-            top_cy + 20.0,
+            top_cy + 19.5,
             &notif.summary,
             13.6,
             true,
-            (250, 252, 255, (250.0 * ease) as u8),
+            alpha_scale(rgba_u8(m3.on_surface, 252), ease),
             Some(text_w),
         );
     }
@@ -2196,19 +2657,23 @@ fn draw_expanded_body(
     op: f32,
 ) {
     let hdr_h = 30.0;
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    let en = is_english(&ctx.app_state.language);
     let tab_defs = [
         (ActiveTab::Media, "Media"),
         (ActiveTab::Notif, "Notif"),
-        (ActiveTab::Focus, "Fokus"),
+        (ActiveTab::Focus, if en { "Focus" } else { "Fokus" }),
         (ActiveTab::Todo, "Todo"),
-        (ActiveTab::Shelf, "Rak"),
-        (ActiveTab::Prayer, "Sholat"),
+        (ActiveTab::Shelf, if en { "Shelf" } else { "Rak" }),
+        (ActiveTab::Prayer, if en { "Prayer" } else { "Sholat" }),
     ];
 
+    let visible_tab_count = if ctx.app_state.prayer_enabled { 6 } else { 5 };
     let mut tab_widths = [0.0f32; 6];
     let mut tab_labels: [String; 6] = Default::default();
     let mut nav_total_w = 4.0f32;
-    for (i, (tid, lbl)) in tab_defs.iter().enumerate() {
+    for (i, (tid, lbl)) in tab_defs.iter().take(visible_tab_count).enumerate() {
         let txt = if *tid == ActiveTab::Notif && ctx.unread_notif_count > 0 {
             format!("Notif {}", ctx.unread_notif_count.min(99))
         } else {
@@ -2222,10 +2687,23 @@ fn draw_expanded_body(
         nav_total_w += tw + 2.0;
     }
 
-    fill_round_rect(pixmap, x, y, nav_total_w, hdr_h, 15.0, alpha_scale((18, 18, 21, 255), op));
+    // M3 Expressive Floating Toolbar Nav Rail (`surfaceContainerHigh`)
+    fill_m3_surface_rect(
+        pixmap,
+        x,
+        y,
+        nav_total_w,
+        hdr_h,
+        hdr_h * 0.5,
+        m3.surface_high,
+        gt.surface_high_a,
+        op,
+        gt.glass,
+        30,
+    );
 
     let mut tx = x + 3.0;
-    for (i, (tid, _)) in tab_defs.iter().enumerate() {
+    for (i, (tid, _)) in tab_defs.iter().take(visible_tab_count).enumerate() {
         let tw = tab_widths[i];
         let pill_r = HitRect::new(tx, y + 2.0, tw, hdr_h - 4.0);
         let active = ctx.active_tab == *tid;
@@ -2233,20 +2711,53 @@ fn draw_expanded_body(
         let hovered = pill_r.contains(ctx.hover_x, ctx.hover_y);
 
         if active {
-            let bg = if has_unread { (52, 211, 153, 255) } else { (244, 244, 245, 255) };
-            fill_round_rect(pixmap, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 13.0, alpha_scale(bg, op));
+            let base = if has_unread {
+                m3.primary_container
+            } else {
+                m3.secondary_container
+            };
+            let bg = if hovered {
+                blend_rgb(base, m3.on_surface, 0.08)
+            } else {
+                base
+            };
+            fill_m3_surface_rect(
+                pixmap,
+                pill_r.x,
+                pill_r.y,
+                pill_r.w,
+                pill_r.h,
+                pill_r.h * 0.5,
+                bg,
+                gt.container_a,
+                op,
+                gt.glass,
+                34,
+            );
         } else if hovered {
-            fill_round_rect(pixmap, pill_r.x, pill_r.y, pill_r.w, pill_r.h, 13.0, alpha_scale((255, 255, 255, 20), op));
+            fill_round_rect(
+                pixmap,
+                pill_r.x,
+                pill_r.y,
+                pill_r.w,
+                pill_r.h,
+                pill_r.h * 0.5,
+                alpha_scale(rgba_u8(m3.surface_highest, gt.surface_highest_a), op),
+            );
         }
 
         let fg = if active {
-            (9, 9, 11, 255)
+            if has_unread {
+                rgba_u8(m3.on_primary_container, 255)
+            } else {
+                rgba_u8(m3.on_secondary_container, 255)
+            }
         } else if has_unread {
-            (52, 211, 153, 255)
+            rgba_u8(m3.primary, 255)
         } else if hovered {
-            (244, 244, 245, 255)
+            rgba_u8(m3.on_surface, 255)
         } else {
-            (161, 161, 170, 240)
+            rgba_u8(m3.on_surface_variant, 242)
         };
         let fg_a = alpha_scale(fg, op);
 
@@ -2274,8 +2785,9 @@ fn draw_expanded_body(
         tx += tw + 2.0;
     }
 
-    let btn_sz = 26.0;
-    let btn_gap = 6.0;
+    // M3 Tonal Icon Buttons (Startup, Settings, Pin, Quit)
+    let btn_sz = 27.0;
+    let btn_gap = 5.5;
     let actions = [
         (0u8, UiAction::ToggleStartup, ctx.app_state.run_on_startup),
         (1u8, UiAction::ToggleSettings, ctx.active_tab == ActiveTab::Settings),
@@ -2289,22 +2801,32 @@ fn draw_expanded_body(
     for (icon_k, act, is_on) in actions {
         let r = HitRect::new(ax, ay, btn_sz, btn_sz);
         let hov = r.contains(ctx.hover_x, ctx.hover_y);
-        let bg = if is_on {
-            (16, 185, 129, 54)
+        let (bg_rgb, bg_a, fg_rgb) = if is_on {
+            let b = if hov {
+                blend_rgb(m3.primary_container, m3.on_surface, 0.09)
+            } else {
+                m3.primary_container
+            };
+            (b, gt.container_a, m3.on_primary_container)
         } else if hov {
-            if icon_k == 3 { (244, 63, 94, 72) } else { (31, 31, 35, 255) }
+            if icon_k == 3 {
+                (m3.error_container, gt.container_a, m3.on_error_container)
+            } else {
+                (m3.surface_highest, gt.surface_highest_a, m3.on_surface)
+            }
         } else {
-            (18, 18, 21, 255)
+            (m3.surface_high, gt.surface_high_a, m3.on_surface_variant)
         };
-        let fg = if is_on {
-            (52, 211, 153, 255)
-        } else if hov {
-            (244, 244, 245, 255)
-        } else {
-            (161, 161, 170, 240)
-        };
-        fill_circle(pixmap, r.x + btn_sz * 0.5, r.y + btn_sz * 0.5, btn_sz * 0.5, alpha_scale(bg, op));
-        draw_header_action_icon(pixmap, icon_k, r.x + btn_sz * 0.5, r.y + btn_sz * 0.5, alpha_scale(fg, op));
+        // Expressive M3: toggled icon button morphs to a rounded squircle, inactive is circular
+        let btn_r = if is_on { 9.5 } else { btn_sz * 0.5 };
+        fill_m3_surface_rect(pixmap, r.x, r.y, btn_sz, btn_sz, btn_r, bg_rgb, bg_a, op, gt.glass, 26);
+        draw_header_action_icon(
+            pixmap,
+            icon_k,
+            r.x + btn_sz * 0.5,
+            r.y + btn_sz * 0.5,
+            alpha_scale(rgba_u8(fg_rgb, 255), op),
+        );
         hitmap.push(r, act);
         ax += btn_sz + btn_gap;
     }
@@ -2314,60 +2836,181 @@ fn draw_expanded_body(
     let page_x = x + ctx.page_slide_x as f32;
     let page_op = (op * ctx.page_slide_fade.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0);
 
+    // For Glass mode during horizontal page slide, snapshot the pristine glass margin strips before drawing
+    let sliding = ctx.page_slide_x.abs() > 0.1;
+    let style = ctx.app_state.island_style.as_str();
+    let wall_pad = if style == "notch" { 6.0 } else { 20.0 };
+    let pw_usize = pixmap.width() as usize;
+    let ph_usize = pixmap.height() as usize;
+    let clear_l = (x - wall_pad).max(0.0).ceil() as usize;
+    let clear_r = ((x + w + wall_pad).floor() as usize).min(pw_usize);
+    let notch_left = (x - 2.0).max(0.0).floor() as usize;
+    let notch_right = ((x + w + 2.0).ceil() as usize).min(pw_usize);
+    let y_start = (page_y.floor().max(0.0) as usize).min(ph_usize);
+    let y_end = ((page_y + page_h).ceil().max(0.0) as usize).min(ph_usize);
+
+    let saved_glass_walls = if sliding && gt.glass && y_end > y_start {
+        let l_cols = notch_left.min(pw_usize).saturating_sub(clear_l);
+        let r_cols = clear_r.saturating_sub(notch_right.min(clear_r));
+        let rows = y_end - y_start;
+        let mut buf_l = vec![0u8; rows * l_cols * 4];
+        let mut buf_r = vec![0u8; rows * r_cols * 4];
+        let src = pixmap.data();
+        for (ri, row) in (y_start..y_end).enumerate() {
+            let row_off = row * pw_usize * 4;
+            if l_cols > 0 {
+                let s = row_off + clear_l * 4;
+                buf_l[ri * l_cols * 4..(ri + 1) * l_cols * 4].copy_from_slice(&src[s..s + l_cols * 4]);
+            }
+            if r_cols > 0 {
+                let s = row_off + notch_right * 4;
+                buf_r[ri * r_cols * 4..(ri + 1) * r_cols * 4].copy_from_slice(&src[s..s + r_cols * 4]);
+            }
+        }
+        Some((l_cols, r_cols, buf_l, buf_r))
+    } else {
+        None
+    };
+
     match ctx.active_tab {
         ActiveTab::Media => draw_page_media(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
         ActiveTab::Notif => draw_page_notif(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
         ActiveTab::Focus => draw_page_focus(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
         ActiveTab::Todo => draw_page_todo(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
         ActiveTab::Shelf => draw_page_shelf(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
-        ActiveTab::Prayer => draw_page_prayer(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
+        ActiveTab::Prayer if ctx.app_state.prayer_enabled => draw_page_prayer(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
+        ActiveTab::Prayer => draw_page_media(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
         ActiveTab::Settings => draw_page_settings(pixmap, fonts, ctx, hitmap, page_x, page_y, w, page_h, page_op),
     }
 
     // Cleanly mask horizontal overflow during page bounce-slide so content glides inside the notch walls
-    if ctx.page_slide_x.abs() > 0.1 {
-        let style = ctx.app_state.island_style.as_str();
-        let bg_rgb = match style {
-            "notch" => (6u8, 6u8, 10u8),
-            "dock" => (8u8, 8u8, 12u8),
-            _ => (7u8, 7u8, 11u8),
-        };
-        let wall_pad = if style == "notch" { 6.0 } else { 20.0 };
-        let clear_l = (x - wall_pad).max(0.0).ceil() as usize;
-        let clear_r = ((x + w + wall_pad).floor() as usize).min(pixmap.width() as usize);
-        let notch_left = (x - 2.0).max(0.0).floor() as usize;
-        let notch_right = ((x + w + 2.0).ceil() as usize).min(pixmap.width() as usize);
-        let y_start = (page_y.floor().max(0.0) as usize).min(pixmap.height() as usize);
-        let y_end = ((page_y + page_h).ceil().max(0.0) as usize).min(pixmap.height() as usize);
-        let pw_usize = pixmap.width() as usize;
+    if sliding {
         let data = pixmap.data_mut();
-        for row in y_start..y_end {
-            let row_off = row * pw_usize * 4;
-            if clear_l > 0 {
-                data[row_off..row_off + clear_l * 4].fill(0);
-            }
-            if clear_r < pw_usize {
-                data[row_off + clear_r * 4..row_off + pw_usize * 4].fill(0);
-            }
-            // Tuck sliding edge cleanly behind inner notch margin (leaving anti-aliased corners intact)
-            for col in clear_l..notch_left.min(pw_usize) {
-                let idx = row_off + col * 4;
-                if data[idx + 3] == 255 {
-                    data[idx] = bg_rgb.0;
-                    data[idx + 1] = bg_rgb.1;
-                    data[idx + 2] = bg_rgb.2;
+        if let Some((l_cols, r_cols, buf_l, buf_r)) = saved_glass_walls {
+            for (ri, row) in (y_start..y_end).enumerate() {
+                let row_off = row * pw_usize * 4;
+                if clear_l > 0 {
+                    data[row_off..row_off + clear_l * 4].fill(0);
+                }
+                if clear_r < pw_usize {
+                    data[row_off + clear_r * 4..row_off + pw_usize * 4].fill(0);
+                }
+                if l_cols > 0 {
+                    let s = row_off + clear_l * 4;
+                    data[s..s + l_cols * 4]
+                        .copy_from_slice(&buf_l[ri * l_cols * 4..(ri + 1) * l_cols * 4]);
+                }
+                if r_cols > 0 {
+                    let s = row_off + notch_right * 4;
+                    data[s..s + r_cols * 4]
+                        .copy_from_slice(&buf_r[ri * r_cols * 4..(ri + 1) * r_cols * 4]);
                 }
             }
-            for col in notch_right..clear_r {
-                let idx = row_off + col * 4;
-                if data[idx + 3] == 255 {
-                    data[idx] = bg_rgb.0;
-                    data[idx + 1] = bg_rgb.1;
-                    data[idx + 2] = bg_rgb.2;
+        } else {
+            let bg_rgb = match style {
+                "notch" => m3.shell,
+                "dock" => blend_rgb(m3.shell, m3.surface_low, 0.25),
+                _ => blend_rgb(m3.shell, m3.surface_low, 0.18),
+            };
+            for row in y_start..y_end {
+                let row_off = row * pw_usize * 4;
+                if clear_l > 0 {
+                    data[row_off..row_off + clear_l * 4].fill(0);
+                }
+                if clear_r < pw_usize {
+                    data[row_off + clear_r * 4..row_off + pw_usize * 4].fill(0);
+                }
+                for col in clear_l..notch_left.min(pw_usize) {
+                    let idx = row_off + col * 4;
+                    if data[idx + 3] == 255 {
+                        data[idx] = bg_rgb.0;
+                        data[idx + 1] = bg_rgb.1;
+                        data[idx + 2] = bg_rgb.2;
+                    }
+                }
+                for col in notch_right..clear_r {
+                    let idx = row_off + col * 4;
+                    if data[idx + 3] == 255 {
+                        data[idx] = bg_rgb.0;
+                        data[idx + 1] = bg_rgb.1;
+                        data[idx + 2] = bg_rgb.2;
+                    }
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum M3BtnStyle {
+    Filled,
+    Tonal,
+    Subtle,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_btn_corners(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    hitmap: &mut UiHitMap,
+    x: f32,
+    y: f32,
+    bh: f32,
+    pad_x: f32,
+    font_sz: f32,
+    label: &str,
+    style: M3BtnStyle,
+    corners: (f32, f32, f32, f32),
+    m3: &M3Palette,
+    op: f32,
+    action: UiAction,
+) -> f32 {
+    let gt = M3GlassTokens::from_ctx(ctx);
+    let tw = fonts.measure_width(label, font_sz, true);
+    let bw = (tw + pad_x * 2.0).max(26.0);
+    let r = HitRect::new(x, y, bw, bh);
+    let hov = r.contains(ctx.hover_x, ctx.hover_y);
+    let (bg_rgb, bg_a, fg_rgb, rim_a) = match style {
+        M3BtnStyle::Filled => {
+            let b = if hov {
+                blend_rgb(m3.primary, m3.on_surface, 0.12)
+            } else {
+                m3.primary
+            };
+            (b, gt.filled_a, m3.on_primary, 42)
+        }
+        M3BtnStyle::Tonal => {
+            let b = if hov {
+                blend_rgb(m3.secondary_container, m3.on_surface, 0.10)
+            } else {
+                m3.secondary_container
+            };
+            (b, gt.container_a, m3.on_secondary_container, 28)
+        }
+        M3BtnStyle::Subtle => {
+            let (b, a) = if hov {
+                (m3.surface_highest, gt.surface_highest_a)
+            } else {
+                (m3.surface_high, gt.surface_high_a)
+            };
+            let f = if hov { m3.on_surface } else { m3.on_surface_variant };
+            (b, a, f, 20)
+        }
+    };
+    fill_m3_surface_corners(pixmap, x, y, bw, bh, corners, bg_rgb, bg_a, op, gt.glass, rim_a);
+    fonts.draw_text_centered_y(
+        pixmap,
+        x + (bw - tw) * 0.5,
+        y + bh * 0.5,
+        label,
+        font_sz,
+        true,
+        alpha_scale(rgba_u8(fg_rgb, 255), op),
+        None,
+    );
+    hitmap.push(r, action);
+    bw
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2386,28 +3029,26 @@ fn draw_pill_btn_sized(
     op: f32,
     action: UiAction,
 ) -> f32 {
-    let tw = fonts.measure_width(label, font_sz, true);
-    let bw = (tw + pad_x * 2.0).max(28.0);
-    let r = HitRect::new(x, y, bw, bh);
-    let hov = r.contains(ctx.hover_x, ctx.hover_y);
-    let bg = if primary {
-        if hov { (228, 228, 231, 255) } else { (244, 244, 245, 255) }
-    } else if hov {
-        (39, 39, 42, 255)
-    } else {
-        (24, 24, 27, 255)
-    };
-    let fg = if primary {
-        (9, 9, 11, 255)
-    } else if hov {
-        (244, 244, 245, 255)
-    } else {
-        (228, 228, 231, 240)
-    };
-    fill_round_rect(pixmap, x, y, bw, bh, bh * 0.5, alpha_scale(bg, op));
-    fonts.draw_text_centered_y(pixmap, x + (bw - tw) * 0.5, y + bh * 0.5, label, font_sz, true, alpha_scale(fg, op), None);
-    hitmap.push(r, action);
-    bw
+    let m3 = ctx.active_m3_palette();
+    let style = if primary { M3BtnStyle::Filled } else { M3BtnStyle::Tonal };
+    let r = bh * 0.5;
+    draw_m3_btn_corners(
+        pixmap,
+        fonts,
+        ctx,
+        hitmap,
+        x,
+        y,
+        bh,
+        pad_x,
+        font_sz,
+        label,
+        style,
+        (r, r, r, r),
+        &m3,
+        op,
+        action,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2423,7 +3064,7 @@ fn draw_pill_btn(
     op: f32,
     action: UiAction,
 ) -> f32 {
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, x, y, 25.0, 10.0, 11.4, label, primary, op, action)
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, x, y, 25.0, 11.0, 11.4, label, primary, op, action)
 }
 
 // =============================================================================
@@ -2493,110 +3134,250 @@ fn draw_page_media(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
 
-    let px = x + 14.0;
-    let py = y + 12.0;
-    let pw = (w - 28.0).max(80.0);
-    let (ar, ag, ab) = ctx.lyric_accent_rgb;
-    let acc = ((ar * 255.0) as u8, (ag * 255.0) as u8, (ab * 255.0) as u8);
+    // Material 3 Expressive flat surface
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
 
-    // 58x58 Album Cover Squircle (real artwork when available, emerald music-note fallback otherwise)
+    let px = x + 15.0;
+    let py = y + 14.0;
+    let pw = (w - 30.0).max(80.0);
+
+    // 58x58 Album Cover Squircle (real artwork when available, flat M3 tonal fallback otherwise)
     let art_sz = 58.0;
     if let Some(ref art) = ctx.album_art {
         draw_album_art(pixmap, art, px, py, op);
     } else {
-        if let Some(art_path) = rounded_rect_path(px, py, art_sz, art_sz, 14.0) {
-            let stops = vec![
-                GradientStop::new(0.0, Color::from_rgba8(52, 211, 153, (255.0 * op) as u8)),
-                GradientStop::new(1.0, Color::from_rgba8(16, 185, 129, (255.0 * op) as u8)),
-            ];
-            if let Some(grad) = LinearGradient::new(
-                Point::from_xy(px, py),
-                Point::from_xy(px + art_sz, py + art_sz),
-                stops,
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let mut p = Paint::default();
-                p.shader = grad;
-                p.anti_alias = true;
-                pixmap.fill_path(&art_path, &p, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-        draw_music_note_icon(pixmap, px + art_sz * 0.5, py + art_sz * 0.5, 1.85, alpha_scale((9, 9, 11, 240), op));
-    }
-
-    // Right Media Controls + 4-bar Visualizer
-    let ctrl_w = 152.0;
-    let ctrl_x = px + pw - ctrl_w;
-    let ctrl_cy = py + art_sz * 0.5;
-
-    let prev_r = HitRect::new(ctrl_x, ctrl_cy - 15.5, 31.0, 31.0);
-    let play_r = HitRect::new(ctrl_x + 37.0, ctrl_cy - 17.5, 35.0, 35.0);
-    let next_r = HitRect::new(ctrl_x + 78.0, ctrl_cy - 15.5, 31.0, 31.0);
-
-    let prev_bg = if prev_r.contains(ctx.hover_x, ctx.hover_y) { (39, 39, 42, 255) } else { (24, 24, 27, 255) };
-    let next_bg = if next_r.contains(ctx.hover_x, ctx.hover_y) { (39, 39, 42, 255) } else { (24, 24, 27, 255) };
-    let play_bg = if play_r.contains(ctx.hover_x, ctx.hover_y) { (228, 228, 231, 255) } else { (244, 244, 245, 255) };
-
-    fill_circle(pixmap, prev_r.x + 15.5, ctrl_cy, 15.5, alpha_scale(prev_bg, op));
-    fill_circle(pixmap, play_r.x + 17.5, ctrl_cy, 17.5, alpha_scale(play_bg, op));
-    fill_circle(pixmap, next_r.x + 15.5, ctrl_cy, 15.5, alpha_scale(next_bg, op));
-
-    draw_prev_icon(pixmap, prev_r.x + 15.5, ctrl_cy, 10.5, alpha_scale((228, 228, 231, 245), op));
-    if ctx.cached_media.playing {
-        draw_pause_icon(pixmap, play_r.x + 17.5, ctrl_cy, 11.5, alpha_scale((9, 9, 11, 255), op));
-    } else {
-        draw_play_icon(pixmap, play_r.x + 18.5, ctrl_cy, 11.5, alpha_scale((9, 9, 11, 255), op));
-    }
-    draw_next_icon(pixmap, next_r.x + 15.5, ctrl_cy, 10.5, alpha_scale((228, 228, 231, 245), op));
-
-    hitmap.push(prev_r, UiAction::MediaPrev);
-    hitmap.push(play_r, UiAction::MediaPlayPause);
-    hitmap.push(next_r, UiAction::MediaNext);
-
-    let vis_x = ctrl_x + 122.0;
-    let base_heights = [5.5f32, 9.5, 13.5, 17.0];
-    for (i, &bh_idle) in base_heights.iter().enumerate() {
-        let bh = if ctx.cached_media.has_player && ctx.cached_media.playing {
-            let wave = ((ctx.wave_phase * 1.15 + i as f64 * 1.15).sin() * 0.5 + 0.5).clamp(0.15, 1.0) as f32;
-            4.5 + wave * 14.5
-        } else {
-            bh_idle
-        };
         fill_round_rect(
             pixmap,
-            vis_x + i as f32 * 6.4,
-            ctrl_cy - bh * 0.5,
-            3.2,
-            bh,
-            1.6,
-            alpha_scale((acc.0, acc.1, acc.2, 245), op),
+            px,
+            py,
+            art_sz,
+            art_sz,
+            15.5,
+            alpha_scale(rgba_u8(m3.primary, 255), op),
+        );
+        draw_music_note_icon(
+            pixmap,
+            px + art_sz * 0.5,
+            py + art_sz * 0.5,
+            1.85,
+            alpha_scale(rgba_u8(m3.on_primary, 245), op),
         );
     }
 
+    // ArchiveTune / Material 3 Expressive Morphing Media Controls
+    let morph = ctx.play_morph.clamp(0.0, 1.0);
+    let play_w = 35.0 + 7.0 * morph; // 35px circle (paused) -> 42px expressive squircle (playing)
+    let play_h = 35.0;
+    let play_r = 17.5 - 6.0 * morph; // 17.5px circle -> 11.5px squircle
+    let side_sz = 31.0;
+    let ctrl_gap = 5.0;
+    let ctrl_block_w = side_sz + ctrl_gap + play_w + ctrl_gap + side_sz;
+    let ctrl_x = px + pw - ctrl_block_w;
+    let ctrl_cy = py + art_sz * 0.5;
+
+    let prev_r = HitRect::new(ctrl_x, ctrl_cy - side_sz * 0.5, side_sz, side_sz);
+    let play_r_rect = HitRect::new(
+        prev_r.x + side_sz + ctrl_gap,
+        ctrl_cy - play_h * 0.5,
+        play_w,
+        play_h,
+    );
+    let next_r = HitRect::new(
+        play_r_rect.x + play_w + ctrl_gap,
+        ctrl_cy - side_sz * 0.5,
+        side_sz,
+        side_sz,
+    );
+
+    let prev_bg = if prev_r.contains(ctx.hover_x, ctx.hover_y) {
+        blend_rgb(m3.secondary_container, m3.on_surface, 0.11)
+    } else {
+        m3.secondary_container
+    };
+    let next_bg = if next_r.contains(ctx.hover_x, ctx.hover_y) {
+        blend_rgb(m3.secondary_container, m3.on_surface, 0.11)
+    } else {
+        m3.secondary_container
+    };
+    let play_base = if ctx.cached_media.playing {
+        m3.primary
+    } else {
+        m3.primary_container
+    };
+    let play_fg = if ctx.cached_media.playing {
+        m3.on_primary
+    } else {
+        m3.on_primary_container
+    };
+    let play_bg = if play_r_rect.contains(ctx.hover_x, ctx.hover_y) {
+        blend_rgb(play_base, m3.on_surface, 0.12)
+    } else {
+        play_base
+    };
+
+    // Expressive Connected-Cap Pill/Squircle Buttons
+    fill_round_rect_corners(
+        pixmap,
+        prev_r.x,
+        prev_r.y,
+        prev_r.w,
+        prev_r.h,
+        (15.5, 9.0, 9.0, 15.5),
+        alpha_scale(rgba_u8(prev_bg, 255), op),
+    );
+    fill_round_rect(
+        pixmap,
+        play_r_rect.x,
+        play_r_rect.y,
+        play_r_rect.w,
+        play_r_rect.h,
+        play_r,
+        alpha_scale(rgba_u8(play_bg, 255), op),
+    );
+    fill_round_rect_corners(
+        pixmap,
+        next_r.x,
+        next_r.y,
+        next_r.w,
+        next_r.h,
+        (9.0, 15.5, 15.5, 9.0),
+        alpha_scale(rgba_u8(next_bg, 255), op),
+    );
+
+    draw_prev_icon(
+        pixmap,
+        prev_r.x + side_sz * 0.5,
+        ctrl_cy,
+        10.5,
+        alpha_scale(rgba_u8(m3.on_secondary_container, 250), op),
+    );
+    if ctx.cached_media.playing {
+        draw_pause_icon(
+            pixmap,
+            play_r_rect.x + play_w * 0.5,
+            ctrl_cy,
+            11.8,
+            alpha_scale(rgba_u8(play_fg, 255), op),
+        );
+    } else {
+        draw_play_icon(
+            pixmap,
+            play_r_rect.x + play_w * 0.5 + 1.0,
+            ctrl_cy,
+            11.8,
+            alpha_scale(rgba_u8(play_fg, 255), op),
+        );
+    }
+    draw_next_icon(
+        pixmap,
+        next_r.x + side_sz * 0.5,
+        ctrl_cy,
+        10.5,
+        alpha_scale(rgba_u8(m3.on_secondary_container, 250), op),
+    );
+
+    hitmap.push(prev_r, UiAction::MediaPrev);
+    hitmap.push(play_r_rect, UiAction::MediaPlayPause);
+    hitmap.push(next_r, UiAction::MediaNext);
+
+    let en = is_english(&ctx.app_state.language);
     let tx = px + art_sz + 14.0;
-    let tw = (ctrl_x - tx - 12.0).max(60.0);
+    let tw = (ctrl_x - tx - 10.0).max(60.0);
     let state_word = if ctx.cached_media.playing {
-        "DIPUTAR"
+        if en { "PLAYING" } else { "DIPUTAR" }
     } else if ctx.cached_media.has_player {
-        "DIJEDA"
+        if en { "PAUSED" } else { "DIJEDA" }
+    } else if en {
+        "READY"
     } else {
         "SIAP"
     };
-    let src_tag = format!(
-        "{} • {} • {}",
-        ctx.cached_media.player_name.to_uppercase(),
-        state_word,
-        ctx.lyric_provider_badge
-    );
-    fonts.draw_text_centered_y(pixmap, tx, py + 9.0, &src_tag, 10.4, true, alpha_scale((52, 211, 153, 250), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 29.0, &ctx.cached_media.title, 15.2, true, alpha_scale((244, 244, 245, 255), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 47.0, &ctx.cached_media.artist, 12.2, false, alpha_scale((161, 161, 170, 240), op), Some(tw));
+    let player_disp = if !ctx.cached_media.has_player {
+        if en { "NO PLAYER".to_string() } else { "TIDAK ADA PEMUTAR".to_string() }
+    } else {
+        ctx.cached_media.player_name.to_uppercase()
+    };
+    let title_disp = if !ctx.cached_media.has_player {
+        if en { "No media playing" } else { "Tidak ada media diputar" }
+    } else {
+        display_media_title(&ctx.cached_media.title, en)
+    };
+    let artist_disp = if !ctx.cached_media.has_player {
+        if en {
+            "Play music in Spotify, Chrome, or VLC"
+        } else {
+            "Putar musik di Spotify, Chrome, atau VLC"
+        }
+    } else {
+        ctx.cached_media.artist.as_str()
+    };
 
-    // Seek Bar
-    let seek_top = py + art_sz + 14.0;
+    // M3 Assist Chip for state + muted player/provider metadata
+    let chip_tw = fonts.measure_width(state_word, 9.4, true);
+    let chip_w = chip_tw + 12.0;
+    let chip_h = 16.0;
+    fill_round_rect(
+        pixmap,
+        tx,
+        py + 1.0,
+        chip_w,
+        chip_h,
+        chip_h * 0.5,
+        alpha_scale(rgba_u8(m3.primary_container, 255), op),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        tx + 6.0,
+        py + 1.0 + chip_h * 0.5,
+        state_word,
+        9.4,
+        true,
+        alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
+        None,
+    );
+    let meta_tag = format!(
+        "{} • {}",
+        player_disp,
+        display_lyric_badge(&ctx.lyric_provider_badge, en)
+    );
+    let meta_x = tx + chip_w + 7.0;
+    let meta_w = (tw - chip_w - 7.0).max(20.0);
+    fonts.draw_text_centered_y(
+        pixmap,
+        meta_x,
+        py + 9.0,
+        &meta_tag,
+        10.0,
+        true,
+        alpha_scale(rgba_u8(m3.primary, 235), op),
+        Some(meta_w),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        tx,
+        py + 30.0,
+        title_disp,
+        15.2,
+        true,
+        alpha_scale(rgba_u8(m3.on_surface, 255), op),
+        Some(tw),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        tx,
+        py + 48.0,
+        artist_disp,
+        12.2,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface_variant, 242), op),
+        Some(tw),
+    );
+
+    // Signature ArchiveTune / PixelMusic Material 3 Expressive Wavy Seek Bar
+    let seek_cy = py + art_sz + 17.0;
     let pos_sec = ctx.interp_pos_sec.max(0.0);
     let len_sec = ctx.cached_media.length_secs as f64;
     let frac = if len_sec > 0.5 {
@@ -2606,86 +3387,145 @@ fn draw_page_media(
     } else {
         0.0
     };
-    let track_h = if ctx.media_seek_dragging { 5.8 } else { 4.2 };
-    let seek_hit = HitRect::new(px, seek_top - 8.0, pw, 22.0);
+    let seek_hit = HitRect::new(px, seek_cy - 11.0, pw, 22.0);
     hitmap.seek_bar = seek_hit;
     hitmap.push(seek_hit, UiAction::MediaSeekBar);
 
-    fill_round_rect(
+    draw_m3_wavy_seekbar(
         pixmap,
         px,
-        seek_top,
+        seek_cy,
         pw,
-        track_h,
-        track_h * 0.5,
-        alpha_scale((255, 255, 255, if ctx.media_seek_dragging { 56 } else { 36 }), op),
+        frac,
+        ctx.seek_wave_amp,
+        ctx.wave_phase as f32,
+        ctx.media_seek_dragging,
+        &m3,
+        op,
     );
-    let fill_w = (pw * frac).max(if frac > 0.002 { track_h } else { 0.0 });
-    if fill_w > 0.0 {
-        fill_round_rect(pixmap, px, seek_top, fill_w, track_h, track_h * 0.5, alpha_scale((acc.0, acc.1, acc.2, 245), op));
-    }
-    let knob_r = if ctx.media_seek_dragging { 6.6 } else { 5.0 };
-    let knob_x = (px + pw * frac).clamp(px + knob_r, px + pw - knob_r);
-    fill_circle(pixmap, knob_x, seek_top + track_h * 0.5, knob_r, alpha_scale((250, 252, 255, 250), op));
-    if ctx.media_seek_dragging {
-        fill_circle(pixmap, knob_x, seek_top + track_h * 0.5, 2.4, alpha_scale((acc.0, acc.1, acc.2, 245), op));
+
+    // PixelMusic-style Tonal Duration Pills cleanly nested inside the Media card
+    let time_cy = seek_cy + 17.5;
+    if time_cy + 8.5 <= y + h - 3.0 {
+        let l_time = format_sec_short(pos_sec);
+        let r_time = if len_sec > 0.5 { format_sec_short(len_sec) } else { "0:00".to_string() };
+        let ltw = fonts.measure_width(&l_time, 10.2, true);
+        let rtw = fonts.measure_width(&r_time, 10.2, true);
+        let pill_h = 17.0f32;
+        let l_pill_w = ltw + 12.0;
+        let r_pill_w = rtw + 12.0;
+        let (l_bg, l_a, l_fg) = if ctx.media_seek_dragging {
+            (m3.primary_container, gt.container_a, m3.on_primary_container)
+        } else {
+            (m3.surface, gt.surface_a, m3.on_surface_variant)
+        };
+        fill_m3_surface_rect(
+            pixmap,
+            px,
+            time_cy - pill_h * 0.5,
+            l_pill_w,
+            pill_h,
+            pill_h * 0.5,
+            l_bg,
+            l_a,
+            op,
+            gt.glass,
+            20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + 6.0,
+            time_cy,
+            &l_time,
+            10.2,
+            true,
+            alpha_scale(rgba_u8(l_fg, 248), op),
+            None,
+        );
+
+        fill_m3_surface_rect(
+            pixmap,
+            px + pw - r_pill_w,
+            time_cy - pill_h * 0.5,
+            r_pill_w,
+            pill_h,
+            pill_h * 0.5,
+            m3.surface,
+            gt.surface_a,
+            op,
+            gt.glass,
+            20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + pw - r_pill_w + 6.0,
+            time_cy,
+            &r_time,
+            10.2,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
+            None,
+        );
     }
 
-    let l_time = format_sec_short(pos_sec);
-    let r_time = if len_sec > 0.5 { format_sec_short(len_sec) } else { "0:00".to_string() };
-    fonts.draw_text_centered_y(pixmap, px, seek_top + 14.0, &l_time, 11.0, false, alpha_scale((143, 148, 161, 235), op), None);
-    let rtw = fonts.measure_width(&r_time, 11.0, false);
-    fonts.draw_text_centered_y(pixmap, px + pw - rtw, seek_top + 14.0, &r_time, 11.0, false, alpha_scale((143, 148, 161, 235), op), None);
-
-    // 3-Line Bottom-to-Top Rolling Karaoke Lyrics (hidden cleanly when no lyrics are active)
+    // 3-Line Bottom-to-Top Rolling Karaoke Lyrics (clean borderless inside the Media card)
     if ctx.cur_lyric.is_empty() {
         return;
     }
 
-    let lyr_top = seek_top + 24.0;
-    let lyr_h = (y + h - lyr_top - 6.0).max(52.0);
-    let lyr_clip = HitRect::new(px, lyr_top, pw, lyr_h);
+    let lyr_box_y = time_cy + 14.0;
+    let lyr_box_h = y + h - lyr_box_y - 8.0;
+    if lyr_box_h < 36.0 {
+        return;
+    }
+
+    let lyr_px = px;
+    let lyr_pw = pw;
+    let lyr_clip = HitRect::new(lyr_px, lyr_box_y, lyr_pw, lyr_box_h);
 
     let t = ctx.media_lyric_anim_prog.clamp(0.0, 1.0) as f32;
-    // Quartic ease-out (fast responsive start -> long silky deceleration settle)
     let ease = 1.0 - (1.0 - t).powi(4);
 
     let prev_txt = ctx.prev_lyric.as_str();
     let main_txt = ctx.cur_lyric.as_str();
     let next_txt = ctx.next_lyric.as_str();
 
-    let y_prev = lyr_top + 13.0;
-    let y_main = lyr_top + 39.0;
-    let y_next = lyr_top + 63.0;
+    let y_prev = lyr_box_y + 16.0;
+    let y_main = lyr_box_y + 42.5;
+    let y_next = lyr_box_y + 66.5;
     let sub_sz = 12.0f32;
-    let active_max_sz = if main_txt.chars().count() > 48 { 14.5 } else { 17.5 };
+    let active_max_sz = if main_txt.chars().count() > 48 { 14.5 } else { 17.2 };
 
-    // A. Outgoing old previous line slides out of the top edge & fades out
     if t < 0.99 && !ctx.prev_prev_lyric.is_empty() && !ctx.cur_lyric.is_empty() {
         let y_out = y_prev - 18.0 * ease;
-        let a = (112.0 * (1.0 - ease).powi(2) * op) as u8;
-        let tr = fonts.truncate_to_width(&ctx.prev_prev_lyric, sub_sz, true, pw);
-        fonts.draw_text_clipped(pixmap, px, y_out, &tr, sub_sz, true, (145, 150, 164, a), Some(lyr_clip));
+        let a = (118.0 * (1.0 - ease).powi(2) * op) as u8;
+        let tr = fonts.truncate_to_width(&ctx.prev_prev_lyric, sub_sz, true, lyr_pw);
+        fonts.draw_text_clipped(
+            pixmap,
+            lyr_px,
+            y_out,
+            &tr,
+            sub_sz,
+            true,
+            rgba_u8(m3.on_surface_variant, a),
+            Some(lyr_clip),
+        );
     }
 
-    // B. Previous line: LARGE -> SMALL (shrinks & dims smoothly while rolling up from main -> prev)
     if !prev_txt.is_empty() {
         let (yp, prev_sz, prev_col) = if !ctx.cur_lyric.is_empty() {
-            let from_sz = if prev_txt.chars().count() > 48 { 14.5 } else { 17.5 };
+            let from_sz = if prev_txt.chars().count() > 48 { 14.5 } else { 17.2 };
             let sz = from_sz + (sub_sz - from_sz) * ease;
-            let r = (248.0 + (140.0 - 248.0) * ease) as u8;
-            let g = (250.0 + (145.0 - 250.0) * ease) as u8;
-            let b = (255.0 + (158.0 - 255.0) * ease) as u8;
-            let a = (242.0 + (116.0 - 242.0) * ease) as u8;
-            (y_main + (y_prev - y_main) * ease, sz, (r, g, b, a))
+            let c = blend_rgb(m3.on_surface, m3.on_surface_variant, ease);
+            let a = (242.0 + (122.0 - 242.0) * ease) as u8;
+            (y_main + (y_prev - y_main) * ease, sz, rgba_u8(c, a))
         } else {
-            (y_prev, sub_sz, (140, 145, 158, 116))
+            (y_prev, sub_sz, rgba_u8(m3.on_surface_variant, 122))
         };
-        let tr = fonts.truncate_to_width(prev_txt, prev_sz, true, pw);
-        fonts.draw_text_clipped(pixmap, px, yp, &tr, prev_sz, true, alpha_scale(prev_col, op), Some(lyr_clip));
+        let tr = fonts.truncate_to_width(prev_txt, prev_sz, true, lyr_pw);
+        fonts.draw_text_clipped(pixmap, lyr_px, yp, &tr, prev_sz, true, alpha_scale(prev_col, op), Some(lyr_clip));
     }
 
-    // C. Main active line: SMALL -> LARGE (grows smoothly while rolling up from next -> main)
     let (ym, main_sz) = if !ctx.cur_lyric.is_empty() {
         let sz = sub_sz + (active_max_sz - sub_sz) * ease;
         (y_next + (y_main - y_next) * ease, sz)
@@ -2695,14 +3535,21 @@ fn draw_page_media(
 
     if main_txt == "●  ●  ●" {
         for i in 0..3 {
-            let dx = px + 8.0 + i as f32 * 16.0;
+            let dx = lyr_px + 8.0 + i as f32 * 16.0;
             let active = i <= ctx.active_word_idx;
             fill_circle(
                 pixmap,
                 dx,
                 ym - 5.0,
                 if active { 4.2 } else { 3.3 },
-                alpha_scale(if active { (250, 252, 255, 245) } else { (132, 140, 155, 110) }, op),
+                alpha_scale(
+                    if active {
+                        rgba_u8(m3.primary, 248)
+                    } else {
+                        rgba_u8(m3.on_surface_variant, 115)
+                    },
+                    op,
+                ),
             );
         }
     } else if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() && !ctx.cur_lyric.is_empty() {
@@ -2718,10 +3565,10 @@ fn draw_page_media(
             wpos.push((idx, ww, total_w));
             total_w += ww + if item.space_after { sp_w } else { 0.0 };
         }
-        let base_x = if total_w > pw {
-            px - (active_center - pw * 0.4).clamp(0.0, total_w - pw)
+        let base_x = if total_w > lyr_pw {
+            lyr_px - (active_center - lyr_pw * 0.4).clamp(0.0, total_w - lyr_pw)
         } else {
-            px
+            lyr_px
         };
         let lyric_style = ctx.app_state.lyric_style.as_str();
         for (idx, ww, rx) in wpos {
@@ -2729,9 +3576,9 @@ fn draw_page_media(
             let txt = &ctx.lyric_words[idx].text;
             if idx < ctx.active_word_idx {
                 let col = if lyric_style == "cinema_glow" {
-                    (205, 212, 228, 160)
+                    rgba_u8(m3.on_surface_variant, 170)
                 } else {
-                    (250, 252, 255, 250)
+                    rgba_u8(m3.on_surface, 250)
                 };
                 fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale(col, op), Some(lyr_clip));
             } else if idx == ctx.active_word_idx {
@@ -2751,12 +3598,21 @@ fn draw_page_media(
                             wy - 15.0,
                             gx1 - gx0,
                             21.0,
-                            10.0,
-                            alpha_scale((acc.0, acc.1, acc.2, 46), op),
+                            10.5,
+                            alpha_scale(rgba_u8(m3.primary_container, 220), op),
                         );
                     }
                 }
-                fonts.draw_text_clipped(pixmap, wx, wy, txt, main_sz, true, alpha_scale((122, 128, 140, 175), op), Some(lyr_clip));
+                fonts.draw_text_clipped(
+                    pixmap,
+                    wx,
+                    wy,
+                    txt,
+                    main_sz,
+                    true,
+                    alpha_scale(rgba_u8(m3.on_surface_variant, 170), op),
+                    Some(lyr_clip),
+                );
                 let fw = if lyric_style == "cinema_glow" {
                     ww + 1.5
                 } else {
@@ -2768,31 +3624,71 @@ fn draw_page_media(
                     (wx + fw).min(lyr_clip.x + lyr_clip.w) - wx.max(lyr_clip.x),
                     lyr_clip.h,
                 );
-                fonts.draw_text_clipped(pixmap, wx, wy, txt, main_sz, true, alpha_scale((250, 252, 255, 255), op), Some(wclip));
+                let hi_fg = if lyric_style == "cinema_glow" {
+                    m3.on_primary_container
+                } else {
+                    blend_rgb(m3.primary, m3.on_surface, 0.45)
+                };
+                fonts.draw_text_clipped(
+                    pixmap,
+                    wx,
+                    wy,
+                    txt,
+                    main_sz,
+                    true,
+                    alpha_scale(rgba_u8(hi_fg, 255), op),
+                    Some(wclip),
+                );
             } else {
-                let dim_a = if lyric_style == "cinema_glow" { 105 } else { 184 };
-                fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale((122, 128, 140, dim_a), op), Some(lyr_clip));
+                let dim_a = if lyric_style == "cinema_glow" { 110 } else { 175 };
+                fonts.draw_text_clipped(
+                    pixmap,
+                    wx,
+                    ym,
+                    txt,
+                    main_sz,
+                    true,
+                    alpha_scale(rgba_u8(m3.on_surface_variant, dim_a), op),
+                    Some(lyr_clip),
+                );
             }
         }
     } else {
         let mw = fonts.measure_width(main_txt, main_sz, true);
-        let prog = if !ctx.cur_lyric.is_empty() { ctx.lyric_line_prog.clamp(0.15, 1.0) as f32 } else { 0.46 };
-        let base_x = if mw > pw {
-            px - (mw - pw) * prog
+        let base_x = if mw > lyr_pw && !ctx.cur_lyric.is_empty() {
+            lyr_px - (mw - lyr_pw) * ctx.lyric_line_prog.clamp(0.0, 1.0) as f32
         } else {
-            px
+            lyr_px
         };
-        fonts.draw_text_clipped(pixmap, base_x, ym, main_txt, main_sz, true, alpha_scale((122, 128, 140, 184), op), Some(lyr_clip));
-        let sw_x0 = base_x.max(lyr_clip.x);
-        let sw_x1 = (base_x + mw * prog).min(lyr_clip.x + lyr_clip.w);
-        let sweep_clip = HitRect::new(sw_x0, lyr_clip.y, (sw_x1 - sw_x0).max(0.0), lyr_clip.h);
-        fonts.draw_text_clipped(pixmap, base_x, ym, main_txt, main_sz, true, alpha_scale((250, 252, 255, 252), op), Some(sweep_clip));
+        fonts.draw_text_clipped(
+            pixmap,
+            base_x,
+            ym,
+            main_txt,
+            main_sz,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 252), op),
+            Some(lyr_clip),
+        );
     }
 
     if !next_txt.is_empty() {
-        let yn = if !ctx.cur_lyric.is_empty() { (y_next + 22.0) + (y_next - (y_next + 22.0)) * ease } else { y_next };
-        let tr = fonts.truncate_to_width(next_txt, sub_sz, true, pw);
-        fonts.draw_text_clipped(pixmap, px, yn, &tr, sub_sz, true, alpha_scale((118, 122, 136, (108.0 * ease) as u8), op), Some(lyr_clip));
+        let yn = if !ctx.cur_lyric.is_empty() {
+            (y_next + 22.0) + (y_next - (y_next + 22.0)) * ease
+        } else {
+            y_next
+        };
+        let tr = fonts.truncate_to_width(next_txt, sub_sz, true, lyr_pw);
+        fonts.draw_text_clipped(
+            pixmap,
+            lyr_px,
+            yn,
+            &tr,
+            sub_sz,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface_variant, (112.0 * ease) as u8), op),
+            Some(lyr_clip),
+        );
     }
 }
 
@@ -2812,51 +3708,126 @@ fn draw_page_notif(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let px = x + 14.0;
-    let py = y + 10.0;
-    let pw = (w - 28.0).max(80.0);
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let en = is_english(&ctx.app_state.language);
+    let px = x + 15.0;
+    let py = y + 11.0;
+    let pw = (w - 30.0).max(80.0);
     let head_cy = py + 12.0;
 
-    let title_w = fonts.draw_text_centered_y(pixmap, px, head_cy, "PUSAT NOTIFIKASI", 10.6, true, alpha_scale((52, 211, 153, 255), op), None);
-    let badge = format!("{} Baru", ctx.unread_notif_count);
-    let bw = fonts.measure_width(&badge, 10.2, true) + 14.0;
-    fill_round_rect(pixmap, px + title_w + 8.0, head_cy - 9.0, bw, 18.0, 9.0, alpha_scale((16, 185, 129, 42), op));
-    fonts.draw_text_centered_y(pixmap, px + title_w + 15.0, head_cy, &badge, 10.2, true, alpha_scale((52, 211, 153, 255), op), None);
+    let heading = if en { "NOTIFICATION CENTER" } else { "PUSAT NOTIFIKASI" };
+    let title_w = fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        head_cy,
+        heading,
+        10.6,
+        true,
+        alpha_scale(rgba_u8(m3.primary, 255), op),
+        None,
+    );
+    let badge = if en {
+        format!("{} New", ctx.unread_notif_count)
+    } else {
+        format!("{} Baru", ctx.unread_notif_count)
+    };
+    let bw = fonts.measure_width(&badge, 10.0, true) + 14.0;
+    fill_round_rect(
+        pixmap,
+        px + title_w + 8.0,
+        head_cy - 9.0,
+        bw,
+        18.0,
+        9.0,
+        alpha_scale(rgba_u8(m3.primary_container, 255), op),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + title_w + 15.0,
+        head_cy,
+        &badge,
+        10.0,
+        true,
+        alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
+        None,
+    );
 
-    // Right buttons: Tes | Baca Semua | Bersihkan (clean spacing, never collides)
-    let w_clear = fonts.measure_width("Bersihkan", 11.2, true) + 18.0;
-    let w_read = fonts.measure_width("Baca Semua", 11.2, true) + 18.0;
-    let w_test = fonts.measure_width("Tes Notch", 11.2, true) + 18.0;
+    // Right M3 buttons: Test (Filled) | Read All (Tonal) | Clear (Subtle)
+    let lbl_clear = if en { "Clear" } else { "Bersihkan" };
+    let lbl_read = if en { "Read All" } else { "Baca Semua" };
+    let lbl_test = if en { "Test Notch" } else { "Tes Notch" };
+    let w_clear = fonts.measure_width(lbl_clear, 11.0, true) + 18.0;
+    let w_read = fonts.measure_width(lbl_read, 11.0, true) + 18.0;
+    let w_test = fonts.measure_width(lbl_test, 11.0, true) + 18.0;
+    let r_pill = 12.0f32;
     let mut bx = px + pw - w_clear;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Bersihkan", false, op, UiAction::NotifClear);
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.0, lbl_clear, M3BtnStyle::Subtle,
+        (r_pill, r_pill, r_pill, r_pill), &m3, op, UiAction::NotifClear,
+    );
     bx -= w_read + 6.0;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Baca Semua", false, op, UiAction::NotifMarkRead);
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.0, lbl_read, M3BtnStyle::Tonal,
+        (r_pill, r_pill, r_pill, r_pill), &m3, op, UiAction::NotifMarkRead,
+    );
     bx -= w_test + 6.0;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.2, "Tes Notch", true, op, UiAction::NotifTest);
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, bx, py, 24.0, 9.0, 11.0, lbl_test, M3BtnStyle::Filled,
+        (r_pill, r_pill, r_pill, r_pill), &m3, op, UiAction::NotifTest,
+    );
 
     if ctx.notif_history.is_empty() {
-        let msg = "Belum ada notifikasi masuk — klik 'Tes Notch' untuk mencoba.";
+        let msg = if en {
+            "No notifications yet — click 'Test Notch' to try it out."
+        } else {
+            "Belum ada notifikasi masuk — klik 'Tes Notch' untuk mencoba."
+        };
         let mw = fonts.measure_width(msg, 12.2, false);
-        fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 62.0, msg, 12.2, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + ((pw - mw) * 0.5).max(0.0),
+            py + 62.0,
+            msg,
+            12.2,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 210), op),
+            Some(pw),
+        );
         return;
     }
 
     let mut cy = py + 32.0;
     let start = ctx.notif_scroll_idx.min(ctx.notif_history.len().saturating_sub(1));
-    for item in ctx.notif_history.iter().skip(start).take(3) {
+    let visible: Vec<_> = ctx.notif_history.iter().skip(start).take(3).collect();
+    let vis_len = visible.len();
+    for (idx, item) in visible.into_iter().enumerate() {
         let card_h = 44.0;
         if cy + card_h > y + h - 4.0 {
             break;
         }
-        let card_bg = if item.urgency >= 2 {
-            (244, 63, 94, 26)
+        let card_rgb = if item.urgency >= 2 {
+            blend_rgb(m3.surface, m3.error_container, 0.45)
         } else if !item.read {
-            (16, 185, 129, 22)
+            blend_rgb(m3.surface, m3.primary_container, 0.36)
         } else {
-            (22, 22, 26, 255)
+            m3.surface
         };
-        fill_round_rect(pixmap, px, cy, pw, card_h, 11.0, alpha_scale(card_bg, op));
+        let corners = grouped_corners(idx, vis_len, 15.0, 5.0);
+        fill_m3_surface_corners(
+            pixmap,
+            px,
+            cy,
+            pw,
+            card_h,
+            corners,
+            card_rgb,
+            gt.surface_a,
+            op,
+            gt.glass,
+            22,
+        );
 
         let (nr, ng, nb) = item.accent_rgb();
         fill_round_rect(
@@ -2865,29 +3836,72 @@ fn draw_page_notif(
             cy + 7.0,
             30.0,
             30.0,
-            9.0,
-            alpha_scale(((nr * 255.0) as u8, (ng * 255.0) as u8, (nb * 255.0) as u8, 46), op),
+            11.0,
+            alpha_scale(((nr * 255.0) as u8, (ng * 255.0) as u8, (nb * 255.0) as u8, 56), op),
         );
         draw_notif_category_icon(pixmap, fonts, item, px + 23.0, cy + 22.0, op, (nr, ng, nb));
 
         let tx = px + 46.0;
         let tw = (pw - 84.0).max(60.0);
-        let top = format!("{} • {}", item.app_name, item.summary);
+        let top = format!("{} • {}", display_notif_app_name(&item.app_name, en), item.summary);
         if item.body.is_empty() {
-            fonts.draw_text_centered_y(pixmap, tx, cy + card_h * 0.5, &top, 12.2, true, alpha_scale((244, 244, 245, 250), op), Some(tw));
+            fonts.draw_text_centered_y(
+                pixmap,
+                tx,
+                cy + card_h * 0.5,
+                &top,
+                12.2,
+                true,
+                alpha_scale(rgba_u8(m3.on_surface, 252), op),
+                Some(tw),
+            );
         } else {
-            fonts.draw_text_centered_y(pixmap, tx, cy + 14.5, &top, 12.2, true, alpha_scale((244, 244, 245, 250), op), Some(tw));
-            fonts.draw_text_centered_y(pixmap, tx, cy + 31.0, &item.body, 11.4, false, alpha_scale((161, 161, 170, 220), op), Some(tw));
+            fonts.draw_text_centered_y(
+                pixmap,
+                tx,
+                cy + 14.5,
+                &top,
+                12.2,
+                true,
+                alpha_scale(rgba_u8(m3.on_surface, 252), op),
+                Some(tw),
+            );
+            fonts.draw_text_centered_y(
+                pixmap,
+                tx,
+                cy + 31.0,
+                &item.body,
+                11.4,
+                false,
+                alpha_scale(rgba_u8(m3.on_surface_variant, 228), op),
+                Some(tw),
+            );
         }
 
         let del_r = HitRect::new(px + pw - 27.0, cy + 12.0, 20.0, 20.0);
-        if del_r.contains(ctx.hover_x, ctx.hover_y) {
-            fill_circle(pixmap, del_r.x + 10.0, del_r.y + 10.0, 10.0, alpha_scale((244, 63, 94, 65), op));
+        let del_hov = del_r.contains(ctx.hover_x, ctx.hover_y);
+        if del_hov {
+            fill_circle(
+                pixmap,
+                del_r.x + 10.0,
+                del_r.y + 10.0,
+                10.0,
+                alpha_scale(rgba_u8(m3.error_container, 255), op),
+            );
         }
-        draw_header_action_icon(pixmap, 3, del_r.x + 10.0, del_r.y + 10.0, alpha_scale((161, 161, 170, 210), op));
+        draw_header_action_icon(
+            pixmap,
+            3,
+            del_r.x + 10.0,
+            del_r.y + 10.0,
+            alpha_scale(
+                rgba_u8(if del_hov { m3.on_error_container } else { m3.on_surface_variant }, 220),
+                op,
+            ),
+        );
         hitmap.push(del_r, UiAction::NotifRemove(item.id));
 
-        cy += card_h + 6.0;
+        cy += card_h + 3.0;
     }
 }
 
@@ -2907,41 +3921,99 @@ fn draw_page_focus(
     h: f32,
     op: f32,
 ) {
-    let gap = 10.0;
+    let gap = 8.0;
     let cw = (w - gap) * 0.5;
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    let en = is_english(&ctx.app_state.language);
 
-    // LEFT CARD: POMODORO FOKUS
-    fill_round_rect(pixmap, x, y, cw, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let lx = x + 13.0;
+    // LEFT CARD: POMODORO FOKUS (M3 Expressive Tonal Card)
+    fill_m3_surface_rect(pixmap, x, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let lx = x + 14.0;
     let ly = y + 12.0;
-    let lw = cw - 26.0;
+    let lw = cw - 28.0;
 
-    let ptag = if ctx.pomo_break_mode { "REHAT" } else { "FOKUS" };
-    fonts.draw_text_centered_y(pixmap, lx, ly + 6.0, ptag, 10.4, true, alpha_scale((52, 211, 153, 255), op), None);
-    let sess = format!("{} Sesi", ctx.app_state.pomo_completed_sessions);
-    let sw = fonts.measure_width(&sess, 10.6, false);
-    fonts.draw_text_centered_y(pixmap, lx + lw - sw, ly + 6.0, &sess, 10.6, false, alpha_scale((161, 161, 170, 220), op), None);
+    let ptag = if ctx.pomo_break_mode {
+        if en { "BREAK" } else { "REHAT" }
+    } else if en {
+        "FOCUS"
+    } else {
+        "FOKUS"
+    };
+    let pomo_accent = if ctx.pomo_break_mode { m3.tertiary } else { m3.primary };
+    fonts.draw_text_centered_y(
+        pixmap,
+        lx,
+        ly + 6.0,
+        ptag,
+        10.4,
+        true,
+        alpha_scale(rgba_u8(pomo_accent, 255), op),
+        None,
+    );
+    let sess = if en {
+        let n = ctx.app_state.pomo_completed_sessions;
+        if n == 1 { "1 Session".to_string() } else { format!("{} Sessions", n) }
+    } else {
+        format!("{} Sesi", ctx.app_state.pomo_completed_sessions)
+    };
+    let sw = fonts.measure_width(&sess, 10.4, true);
+    let chip_w = sw + 12.0;
+    fill_m3_surface_rect(
+        pixmap,
+        lx + lw - chip_w,
+        ly - 2.0,
+        chip_w,
+        16.5,
+        8.25,
+        m3.surface_high,
+        gt.surface_high_a,
+        op,
+        gt.glass,
+        20,
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        lx + lw - chip_w + 6.0,
+        ly + 6.2,
+        &sess,
+        10.4,
+        true,
+        alpha_scale(rgba_u8(m3.on_surface_variant, 235), op),
+        None,
+    );
 
     let pm = ctx.pomo_remaining_secs / 60;
     let ps = ctx.pomo_remaining_secs % 60;
     fonts.draw_text_centered_y(
         pixmap,
         lx,
-        ly + 35.0,
+        ly + 36.0,
         &format!("{:02}:{:02}", pm, ps),
         27.0,
         true,
-        alpha_scale((244, 244, 245, 255), op),
+        alpha_scale(rgba_u8(m3.on_surface, 255), op),
         None,
     );
 
-    // Compact right-aligned quick adjust pills (never overlap digits!)
+    // M3 Expressive Connected Quick-Adjust Stepper Pills
     let mut rx_cur = lx + lw;
-    for (lbl, delta) in [("+5", 5), ("+1", 1), ("-1", -1), ("-5", -5)] {
-        let bw = (fonts.measure_width(lbl, 10.6, true) + 12.0).max(28.0);
+    let pomo_steps = [("+5", 5), ("+1", 1), ("-1", -1), ("-5", -5)];
+    for (idx, (lbl, delta)) in pomo_steps.iter().enumerate() {
+        let bw = (fonts.measure_width(lbl, 10.4, true) + 12.0).max(27.0);
         rx_cur -= bw;
-        draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx_cur, ly + 23.0, 23.0, 6.0, 10.6, lbl, false, op, UiAction::PomoAdjust(delta));
-        rx_cur -= 4.0;
+        let corners = if idx == 0 {
+            (5.0, 11.5, 11.5, 5.0)
+        } else if idx + 1 == pomo_steps.len() {
+            (11.5, 5.0, 5.0, 11.5)
+        } else {
+            (5.0, 5.0, 5.0, 5.0)
+        };
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, rx_cur, ly + 24.0, 23.0, 6.0, 10.4, lbl,
+            M3BtnStyle::Subtle, corners, &m3, op, UiAction::PomoAdjust(*delta),
+        );
+        rx_cur -= 2.5;
     }
 
     let p_frac = if ctx.pomo_total_secs > 0 {
@@ -2949,51 +4021,95 @@ fn draw_page_focus(
     } else {
         1.0
     };
-    fill_round_rect(pixmap, lx, ly + 60.0, lw, 5.0, 2.5, alpha_scale((39, 39, 42, 255), op));
-    fill_round_rect(pixmap, lx, ly + 60.0, (lw * p_frac).max(5.0), 5.0, 2.5, alpha_scale((16, 185, 129, 255), op));
+    draw_m3_linear_progress(pixmap, lx, ly + 59.0, lw, 5.5, p_frac, pomo_accent, m3.surface_highest, op);
 
     let btn_y = ly + 76.0;
-    let start_lbl = if ctx.pomo_running { "Jeda" } else { "Mulai" };
+    let start_lbl = if ctx.pomo_running {
+        if en { "Pause" } else { "Jeda" }
+    } else if en {
+        "Start"
+    } else {
+        "Mulai"
+    };
     let w1 = draw_pill_btn(pixmap, fonts, ctx, hitmap, lx, btn_y, start_lbl, true, op, UiAction::PomoStartPause);
     let w2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, lx + w1 + 6.0, btn_y, "Reset", false, op, UiAction::PomoReset);
     let mode_lbl = if ctx.pomo_break_mode {
-        format!("Fokus {}m", ctx.app_state.pomo_focus_mins)
+        if en {
+            format!("Focus {}m", ctx.app_state.pomo_focus_mins)
+        } else {
+            format!("Fokus {}m", ctx.app_state.pomo_focus_mins)
+        }
+    } else if en {
+        format!("Break {}m", ctx.app_state.pomo_break_mins)
     } else {
         format!("Rehat {}m", ctx.app_state.pomo_break_mins)
     };
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, lx + w1 + w2 + 12.0, btn_y, &mode_lbl, false, op, UiAction::PomoToggleMode);
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, lx + w1 + w2 + 12.0, btn_y, 25.0, 10.0, 11.2, &mode_lbl,
+        M3BtnStyle::Subtle, (12.5, 12.5, 12.5, 12.5), &m3, op, UiAction::PomoToggleMode,
+    );
 
-    // RIGHT CARD: ALARM PENGINGAT
+    // RIGHT CARD: ALARM PENGINGAT (M3 Expressive Tonal Card)
     let rx = x + cw + gap;
-    fill_round_rect(pixmap, rx, y, cw, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let rlx = rx + 13.0;
-
-    fonts.draw_text_centered_y(pixmap, rlx, ly + 6.0, "ALARM PENGINGAT", 10.4, true, alpha_scale((52, 211, 153, 255), op), None);
-    let astat = if ctx.alarm_ringing {
-        "BERBUNYI!"
-    } else if ctx.app_state.alarm_enabled {
-        "AKTIF"
-    } else {
-        "NONAKTIF"
-    };
-    let asw = fonts.measure_width(astat, 10.4, true);
-    let acol = if ctx.alarm_ringing {
-        (251, 113, 133, 255)
-    } else if ctx.app_state.alarm_enabled {
-        (52, 211, 153, 255)
-    } else {
-        (161, 161, 170, 220)
-    };
-    fonts.draw_text_centered_y(pixmap, rlx + lw - asw, ly + 6.0, astat, 10.4, true, alpha_scale(acol, op), None);
+    fill_m3_surface_rect(pixmap, rx, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let rlx = rx + 14.0;
 
     fonts.draw_text_centered_y(
         pixmap,
         rlx,
-        ly + 35.0,
+        ly + 6.0,
+        if en { "REMINDER ALARM" } else { "ALARM PENGINGAT" },
+        10.4,
+        true,
+        alpha_scale(rgba_u8(m3.primary, 255), op),
+        None,
+    );
+    let astat = if ctx.alarm_ringing {
+        if en { "RINGING!" } else { "BERBUNYI!" }
+    } else if ctx.app_state.alarm_enabled {
+        if en { "ACTIVE" } else { "AKTIF" }
+    } else if en {
+        "OFF"
+    } else {
+        "NONAKTIF"
+    };
+    let asw = fonts.measure_width(astat, 10.0, true);
+    let (abadge_bg, abadge_fg) = if ctx.alarm_ringing {
+        (m3.error_container, m3.on_error_container)
+    } else if ctx.app_state.alarm_enabled {
+        (m3.primary_container, m3.on_primary_container)
+    } else {
+        (m3.surface_high, m3.on_surface_variant)
+    };
+    let achip_w = asw + 12.0;
+    fill_round_rect(
+        pixmap,
+        rlx + lw - achip_w,
+        ly - 2.0,
+        achip_w,
+        16.5,
+        8.25,
+        alpha_scale(rgba_u8(abadge_bg, 255), op),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        rlx + lw - achip_w + 6.0,
+        ly + 6.2,
+        astat,
+        10.0,
+        true,
+        alpha_scale(rgba_u8(abadge_fg, 255), op),
+        None,
+    );
+
+    fonts.draw_text_centered_y(
+        pixmap,
+        rlx,
+        ly + 36.0,
         &format!("{:02}:{:02}", ctx.app_state.alarm_hour.min(23), ctx.app_state.alarm_min.min(59)),
         27.0,
         true,
-        alpha_scale((244, 244, 245, 255), op),
+        alpha_scale(rgba_u8(m3.on_surface, 255), op),
         None,
     );
 
@@ -3002,31 +4118,45 @@ fn draw_page_focus(
         ("+5", UiAction::AlarmAdjustMin(5)),
         ("+1", UiAction::AlarmAdjustMin(1)),
         ("-5", UiAction::AlarmAdjustMin(-5)),
-        ("+1j", UiAction::AlarmAdjustHour(1)),
+        (if en { "+1h" } else { "+1j" }, UiAction::AlarmAdjustHour(1)),
     ];
-    for (lbl, act) in alarm_pills {
-        let bw = (fonts.measure_width(lbl, 10.6, true) + 12.0).max(28.0);
+    for (idx, (lbl, act)) in alarm_pills.iter().enumerate() {
+        let bw = (fonts.measure_width(lbl, 10.4, true) + 12.0).max(27.0);
         arx -= bw;
-        draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, arx, ly + 23.0, 23.0, 6.0, 10.6, lbl, false, op, act);
-        arx -= 4.0;
+        let corners = if idx == 0 {
+            (5.0, 11.5, 11.5, 5.0)
+        } else if idx + 1 == alarm_pills.len() {
+            (11.5, 5.0, 5.0, 11.5)
+        } else {
+            (5.0, 5.0, 5.0, 5.0)
+        };
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, arx, ly + 24.0, 23.0, 6.0, 10.4, lbl,
+            M3BtnStyle::Subtle, corners, &m3, op, *act,
+        );
+        arx -= 2.5;
     }
 
-    fill_round_rect(pixmap, rlx, ly + 60.0, lw, 5.0, 2.5, alpha_scale((39, 39, 42, 255), op));
-    if ctx.app_state.alarm_enabled || ctx.alarm_ringing {
-        let bar_col = if ctx.alarm_ringing { (244, 63, 94, 255) } else { (16, 185, 129, 255) };
-        fill_round_rect(pixmap, rlx, ly + 60.0, lw, 5.0, 2.5, alpha_scale(bar_col, op));
-    }
+    let alarm_frac = if ctx.app_state.alarm_enabled || ctx.alarm_ringing { 1.0 } else { 0.0 };
+    let alarm_bar = if ctx.alarm_ringing { m3.error } else { m3.primary };
+    draw_m3_linear_progress(pixmap, rlx, ly + 59.0, lw, 5.5, alarm_frac, alarm_bar, m3.surface_highest, op);
 
     let tog_lbl = if ctx.alarm_ringing {
         "Stop"
     } else if ctx.app_state.alarm_enabled {
-        "Matikan"
+        if en { "Turn Off" } else { "Matikan" }
+    } else if en {
+        "Enable"
     } else {
         "Aktifkan"
     };
     let aw1 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx, btn_y, tog_lbl, true, op, UiAction::AlarmToggle);
-    let aw2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + 6.0, btn_y, "Tunda 5m", false, op, UiAction::AlarmSnooze5);
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + aw2 + 12.0, btn_y, "-1j", false, op, UiAction::AlarmAdjustHour(-1));
+    let aw2 = draw_pill_btn(pixmap, fonts, ctx, hitmap, rlx + aw1 + 6.0, btn_y, if en { "Snooze 5m" } else { "Tunda 5m" }, false, op, UiAction::AlarmSnooze5);
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, rlx + aw1 + aw2 + 12.0, btn_y, 25.0, 10.0, 11.2,
+        if en { "-1h" } else { "-1j" }, M3BtnStyle::Subtle, (12.5, 12.5, 12.5, 12.5), &m3, op,
+        UiAction::AlarmAdjustHour(-1),
+    );
 }
 
 // =============================================================================
@@ -3045,94 +4175,172 @@ fn draw_page_todo(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let px = x + 14.0;
-    let py = y + 10.0;
-    let pw = (w - 28.0).max(80.0);
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let en = is_english(&ctx.app_state.language);
+    let px = x + 15.0;
+    let py = y + 11.0;
+    let pw = (w - 30.0).max(80.0);
 
-    let add_w = fonts.measure_width("+ Tambah", 11.4, true) + 20.0;
+    let add_lbl = if en { "+ Add" } else { "+ Tambah" };
+    let add_w = fonts.measure_width(add_lbl, 11.4, true) + 22.0;
     let entry_w = (pw - add_w - 8.0).max(80.0);
-    let entry_r = HitRect::new(px, py, entry_w, 27.0);
+    let entry_r = HitRect::new(px, py, entry_w, 28.0);
     let focused = ctx.focused_input == Some(InputField::Todo);
-    fill_round_rect(
+    fill_m3_surface_rect(
         pixmap,
         entry_r.x,
         entry_r.y,
         entry_r.w,
         entry_r.h,
-        8.5,
-        alpha_scale(if focused { (30, 30, 36, 255) } else { (24, 24, 27, 255) }, op),
+        14.0,
+        if focused { m3.surface_highest } else { m3.surface_high },
+        if focused { gt.surface_highest_a } else { gt.surface_high_a },
+        op,
+        gt.glass,
+        24,
     );
     hitmap.push(entry_r, UiAction::FocusInput(InputField::Todo));
 
     let display = if ctx.todo_draft.is_empty() && !focused {
-        ("Tulis tugas atau catatan baru…", (120, 120, 132, 220))
+        (
+            if en {
+                "Write a new task or note…"
+            } else {
+                "Tulis tugas atau catatan baru…"
+            },
+            rgba_u8(m3.on_surface_variant, 205),
+        )
     } else {
-        (ctx.todo_draft.as_str(), (244, 244, 245, 255))
+        (ctx.todo_draft.as_str(), rgba_u8(m3.on_surface, 255))
     };
     let text_w = fonts.draw_text_centered_y(
         pixmap,
-        entry_r.x + 11.0,
+        entry_r.x + 12.0,
         entry_r.y + entry_r.h * 0.5,
         display.0,
         12.0,
         false,
         alpha_scale(display.1, op),
-        Some(entry_w - 22.0),
+        Some(entry_w - 24.0),
     );
     if focused && (ctx.cursor_blink.sin() >= 0.0) {
-        let cx = (entry_r.x + 11.0 + text_w + 1.0).min(entry_r.x + entry_w - 8.0);
-        draw_line(pixmap, cx, entry_r.y + 6.0, cx, entry_r.y + 21.0, 1.5, alpha_scale((52, 211, 153, 255), op));
+        let cx = (entry_r.x + 12.0 + text_w + 1.0).min(entry_r.x + entry_w - 10.0);
+        draw_line(
+            pixmap,
+            cx,
+            entry_r.y + 6.5,
+            cx,
+            entry_r.y + 21.5,
+            1.6,
+            alpha_scale(rgba_u8(m3.primary, 255), op),
+        );
     }
 
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, py + 1.0, "+ Tambah", true, op, UiAction::TodoAdd);
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, py + 1.0, 26.0, 11.0, 11.4, add_lbl, true, op, UiAction::TodoAdd);
 
     if ctx.app_state.todos.is_empty() {
-        let msg = "Belum ada tugas. Klik kotak di atas, ketik, lalu tekan Enter.";
+        let msg = if en {
+            "No tasks yet. Click the box above, type, and press Enter."
+        } else {
+            "Belum ada tugas. Klik kotak di atas, ketik, lalu tekan Enter."
+        };
         let mw = fonts.measure_width(msg, 12.0, false);
-        fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 68.0, msg, 12.0, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + ((pw - mw) * 0.5).max(0.0),
+            py + 68.0,
+            msg,
+            12.0,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 210), op),
+            Some(pw),
+        );
         return;
     }
 
-    let mut cy = py + 35.0;
+    let mut cy = py + 36.0;
     let start = ctx.todo_scroll_idx.min(ctx.app_state.todos.len().saturating_sub(1));
-    for (offset, item) in ctx.app_state.todos.iter().skip(start).take(4).enumerate() {
+    let visible: Vec<_> = ctx.app_state.todos.iter().skip(start).take(4).enumerate().collect();
+    let vis_len = visible.len();
+    for (offset, item) in visible {
         let idx = start + offset;
-        let row_h = 29.0;
+        let row_h = 30.0;
         if cy + row_h > y + h - 4.0 {
             break;
         }
         let row_r = HitRect::new(px, cy, pw, row_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
-        fill_round_rect(pixmap, px, cy, pw, row_h, 9.0, alpha_scale(if hov { (28, 28, 34, 255) } else { (22, 22, 26, 255) }, op));
+        let (row_rgb, row_a) = if hov {
+            (m3.surface_high, gt.surface_high_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        let corners = grouped_corners(offset, vis_len, 14.0, 5.0);
+        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.glass, 20);
 
-        let cb_r = HitRect::new(px + 9.0, cy + 7.0, 15.0, 15.0);
-        fill_round_rect(
-            pixmap,
-            cb_r.x,
-            cb_r.y,
-            15.0,
-            15.0,
-            4.5,
-            alpha_scale(if item.completed { (16, 185, 129, 255) } else { (39, 39, 42, 255) }, op),
-        );
+        // Authentic Material 3 Rounded Checkbox
+        let cb_r = HitRect::new(px + 10.0, cy + 7.0, 16.0, 16.0);
         if item.completed {
-            draw_line(pixmap, cb_r.x + 3.5, cb_r.y + 7.8, cb_r.x + 6.5, cb_r.y + 10.8, 1.8, alpha_scale((9, 9, 11, 255), op));
-            draw_line(pixmap, cb_r.x + 6.5, cb_r.y + 10.8, cb_r.x + 11.5, cb_r.y + 4.5, 1.8, alpha_scale((9, 9, 11, 255), op));
+            fill_round_rect(pixmap, cb_r.x, cb_r.y, 16.0, 16.0, 5.0, alpha_scale(rgba_u8(m3.primary, 255), op));
+            draw_line(
+                pixmap,
+                cb_r.x + 3.8,
+                cb_r.y + 8.2,
+                cb_r.x + 6.9,
+                cb_r.y + 11.3,
+                1.8,
+                alpha_scale(rgba_u8(m3.on_primary, 255), op),
+            );
+            draw_line(
+                pixmap,
+                cb_r.x + 6.9,
+                cb_r.y + 11.3,
+                cb_r.x + 12.2,
+                cb_r.y + 4.8,
+                1.8,
+                alpha_scale(rgba_u8(m3.on_primary, 255), op),
+            );
+        } else {
+            fill_round_rect(
+                pixmap,
+                cb_r.x,
+                cb_r.y,
+                16.0,
+                16.0,
+                5.0,
+                alpha_scale(rgba_u8(m3.surface_highest, 255), op),
+            );
         }
         hitmap.push(HitRect::new(px, cy, pw - 30.0, row_h), UiAction::TodoToggle(idx));
 
-        let txt_col = if item.completed { (120, 120, 132, 220) } else { (244, 244, 245, 250) };
-        fonts.draw_text_centered_y(pixmap, px + 32.0, cy + row_h * 0.5, &item.text, 12.2, false, alpha_scale(txt_col, op), Some(pw - 64.0));
+        let txt_col = if item.completed {
+            rgba_u8(m3.on_surface_variant, 175)
+        } else {
+            rgba_u8(m3.on_surface, 252)
+        };
+        let todo_disp = display_todo_text(&item.text, en);
+        fonts.draw_text_centered_y(pixmap, px + 34.0, cy + row_h * 0.5, todo_disp, 12.2, false, alpha_scale(txt_col, op), Some(pw - 66.0));
 
-        let del_r = HitRect::new(px + pw - 25.0, cy + 4.5, 20.0, 20.0);
-        if del_r.contains(ctx.hover_x, ctx.hover_y) {
-            fill_circle(pixmap, del_r.x + 10.0, del_r.y + 10.0, 9.0, alpha_scale((244, 63, 94, 65), op));
+        let del_r = HitRect::new(px + pw - 26.0, cy + 5.0, 20.0, 20.0);
+        let del_hov = del_r.contains(ctx.hover_x, ctx.hover_y);
+        if del_hov {
+            fill_circle(pixmap, del_r.x + 10.0, del_r.y + 10.0, 9.5, alpha_scale(rgba_u8(m3.error_container, 255), op));
         }
-        draw_header_action_icon(pixmap, 3, del_r.x + 10.0, del_r.y + 10.0, alpha_scale((161, 161, 170, 200), op));
+        draw_header_action_icon(
+            pixmap,
+            3,
+            del_r.x + 10.0,
+            del_r.y + 10.0,
+            alpha_scale(
+                rgba_u8(if del_hov { m3.on_error_container } else { m3.on_surface_variant }, 215),
+                op,
+            ),
+        );
         hitmap.push(del_r, UiAction::TodoDelete(idx));
 
-        cy += row_h + 5.0;
+        cy += row_h + 2.5;
     }
 }
 
@@ -3152,61 +4360,136 @@ fn draw_page_shelf(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let px = x + 14.0;
-    let py = y + 10.0;
-    let pw = (w - 28.0).max(80.0);
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let px = x + 15.0;
+    let py = y + 11.0;
+    let pw = (w - 30.0).max(80.0);
 
-    fill_round_rect(pixmap, px, py, pw, 34.0, 10.0, alpha_scale((22, 22, 26, 255), op));
-    draw_tab_icon(pixmap, 4, px + 16.0, py + 17.0, alpha_scale((52, 211, 153, 240), op));
+    fill_m3_surface_rect(pixmap, px, py, pw, 35.0, 15.0, m3.surface_high, gt.surface_high_a, op, gt.glass, 24);
+    let en = is_english(&ctx.app_state.language);
+    draw_tab_icon(pixmap, 4, px + 17.0, py + 17.5, alpha_scale(rgba_u8(m3.primary, 250), op));
     fonts.draw_text_centered_y(
         pixmap,
-        px + 30.0,
-        py + 17.0,
-        "Simpan pintasan file cepat ke Rak Arwiland",
+        px + 32.0,
+        py + 17.5,
+        if en {
+            "Save quick file shortcuts to Arwiland Shelf"
+        } else {
+            "Simpan pintasan file cepat ke Rak Arwiland"
+        },
         12.0,
         false,
-        alpha_scale((161, 161, 170, 235), op),
-        Some(pw - 170.0),
+        alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
+        Some(pw - 178.0),
     );
-    let w_clr = fonts.measure_width("Hapus", 11.4, true) + 20.0;
-    let w_pick = fonts.measure_width("Pilih File", 11.4, true) + 20.0;
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - 6.0, py + 4.5, "Hapus", false, op, UiAction::ShelfClear);
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - w_clr - w_pick - 12.0, py + 4.5, "Pilih File", true, op, UiAction::ShelfPickFile);
+    let lbl_clr = if en { "Clear" } else { "Hapus" };
+    let lbl_pick = if en { "Pick File" } else { "Pilih File" };
+    let w_clr = fonts.measure_width(lbl_clr, 11.2, true) + 20.0;
+    let w_pick = fonts.measure_width(lbl_pick, 11.2, true) + 20.0;
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, px + pw - w_clr - 6.0, py + 5.0, 25.0, 10.0, 11.2, lbl_clr,
+        M3BtnStyle::Tonal, (12.5, 12.5, 12.5, 12.5), &m3, op, UiAction::ShelfClear,
+    );
+    draw_m3_btn_corners(
+        pixmap, fonts, ctx, hitmap, px + pw - w_clr - w_pick - 12.0, py + 5.0, 25.0, 10.0, 11.2, lbl_pick,
+        M3BtnStyle::Filled, (12.5, 12.5, 12.5, 12.5), &m3, op, UiAction::ShelfPickFile,
+    );
 
     if ctx.app_state.shelf_files.is_empty() {
-        let msg = "Rak file kosong — klik 'Pilih File' untuk menambahkan file.";
+        let msg = if en {
+            "Shelf is empty — click 'Pick File' to add files."
+        } else {
+            "Rak file kosong — klik 'Pilih File' untuk menambahkan file."
+        };
         let mw = fonts.measure_width(msg, 12.0, false);
-        fonts.draw_text_centered_y(pixmap, px + ((pw - mw) * 0.5).max(0.0), py + 72.0, msg, 12.0, false, alpha_scale((161, 161, 170, 200), op), Some(pw));
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + ((pw - mw) * 0.5).max(0.0),
+            py + 72.0,
+            msg,
+            12.0,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 210), op),
+            Some(pw),
+        );
         return;
     }
 
-    let mut cy = py + 40.0;
+    let mut cy = py + 41.0;
     let start = ctx.shelf_scroll_idx.min(ctx.app_state.shelf_files.len().saturating_sub(1));
-    for (offset, f) in ctx.app_state.shelf_files.iter().skip(start).take(4).enumerate() {
+    let visible: Vec<_> = ctx.app_state.shelf_files.iter().skip(start).take(4).enumerate().collect();
+    let vis_len = visible.len();
+    for (offset, f) in visible {
         let idx = start + offset;
-        let row_h = 29.0;
+        let row_h = 30.0;
         if cy + row_h > y + h - 4.0 {
             break;
         }
         let row_r = HitRect::new(px, cy, pw, row_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
-        fill_round_rect(pixmap, px, cy, pw, row_h, 9.0, alpha_scale(if hov { (28, 28, 34, 255) } else { (22, 22, 26, 255) }, op));
+        let (row_rgb, row_a) = if hov {
+            (m3.surface_high, gt.surface_high_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        let corners = grouped_corners(offset, vis_len, 14.0, 5.0);
+        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.glass, 20);
 
         let sz_str = &f.size_label;
-        let sz_w = fonts.measure_width(sz_str, 10.8, false);
-        fonts.draw_text_centered_y(pixmap, px + 11.0, cy + row_h * 0.5, &f.name, 12.0, true, alpha_scale((244, 244, 245, 250), op), Some(pw - sz_w - 52.0));
-        fonts.draw_text_centered_y(pixmap, px + pw - sz_w - 30.0, cy + row_h * 0.5, sz_str, 10.8, false, alpha_scale((161, 161, 170, 210), op), None);
+        let sz_w = fonts.measure_width(sz_str, 10.4, true);
+        let chip_w = sz_w + 12.0;
+        let chip_x = px + pw - chip_w - 30.0;
+        fill_round_rect(
+            pixmap,
+            chip_x,
+            cy + 6.5,
+            chip_w,
+            17.0,
+            8.5,
+            alpha_scale(rgba_u8(m3.secondary_container, 255), op),
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + 12.0,
+            cy + row_h * 0.5,
+            &f.name,
+            12.0,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 252), op),
+            Some(pw - chip_w - 52.0),
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            chip_x + 6.0,
+            cy + row_h * 0.5,
+            sz_str,
+            10.4,
+            true,
+            alpha_scale(rgba_u8(m3.on_secondary_container, 240), op),
+            None,
+        );
         hitmap.push(HitRect::new(px, cy, pw - 28.0, row_h), UiAction::ShelfOpen(idx));
 
-        let del_r = HitRect::new(px + pw - 25.0, cy + 4.5, 20.0, 20.0);
-        if del_r.contains(ctx.hover_x, ctx.hover_y) {
-            fill_circle(pixmap, del_r.x + 10.0, del_r.y + 10.0, 9.0, alpha_scale((244, 63, 94, 65), op));
+        let del_r = HitRect::new(px + pw - 25.0, cy + 5.0, 20.0, 20.0);
+        let del_hov = del_r.contains(ctx.hover_x, ctx.hover_y);
+        if del_hov {
+            fill_circle(pixmap, del_r.x + 10.0, del_r.y + 10.0, 9.5, alpha_scale(rgba_u8(m3.error_container, 255), op));
         }
-        draw_header_action_icon(pixmap, 3, del_r.x + 10.0, del_r.y + 10.0, alpha_scale((161, 161, 170, 200), op));
+        draw_header_action_icon(
+            pixmap,
+            3,
+            del_r.x + 10.0,
+            del_r.y + 10.0,
+            alpha_scale(
+                rgba_u8(if del_hov { m3.on_error_container } else { m3.on_surface_variant }, 215),
+                op,
+            ),
+        );
         hitmap.push(del_r, UiAction::ShelfRemove(idx));
 
-        cy += row_h + 5.0;
+        cy += row_h + 2.5;
     }
 }
 
@@ -3226,73 +4509,159 @@ fn draw_page_prayer(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let px = x + 14.0;
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let px = x + 15.0;
     let py = y + 11.0;
-    let pw = (w - 28.0).max(80.0);
+    let pw = (w - 30.0).max(80.0);
     let ps = &ctx.prayer_schedule;
 
     let city_btn_lbl = format!("{} ({})", ps.city, ps.tz_label);
-    let city_bw = (fonts.measure_width(&city_btn_lbl, 11.4, true) + 22.0).min(210.0);
-    let city_tr = fonts.truncate_to_width(&city_btn_lbl, 11.4, true, city_bw - 18.0);
+    let city_bw = (fonts.measure_width(&city_btn_lbl, 11.2, true) + 22.0).min(210.0);
+    let city_tr = fonts.truncate_to_width(&city_btn_lbl, 11.2, true, city_bw - 18.0);
     draw_pill_btn(pixmap, fonts, ctx, hitmap, px + pw - city_bw, py + 4.0, &city_tr, false, op, UiAction::PrayerCycleCity);
 
     let left_w = (pw - city_bw - 10.0).max(100.0);
-    fonts.draw_text_centered_y(pixmap, px, py + 7.0, "JADWAL SHOLAT", 10.4, true, alpha_scale((52, 211, 153, 255), op), None);
-    let next_str = format!("{} pukul {} ({})", ps.next_prayer_name, ps.next_prayer_time, ps.countdown_str);
-    fonts.draw_text_centered_y(pixmap, px, py + 24.0, &next_str, 14.2, true, alpha_scale((244, 244, 245, 255), op), Some(left_w));
+    let en = is_english(&ctx.app_state.language);
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        py + 7.0,
+        if en { "PRAYER TIMES" } else { "JADWAL SHOLAT" },
+        10.4,
+        true,
+        alpha_scale(rgba_u8(m3.primary, 255), op),
+        None,
+    );
+    let next_p_disp = prayer_display_name(&ps.next_prayer_name, en);
+    let next_str = if en {
+        format!("{} at {} ({})", next_p_disp, ps.next_prayer_time, ps.countdown_str)
+    } else {
+        format!("{} pukul {} ({})", next_p_disp, ps.next_prayer_time, ps.countdown_str)
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        py + 24.0,
+        &next_str,
+        14.2,
+        true,
+        alpha_scale(rgba_u8(m3.on_surface, 255), op),
+        Some(left_w),
+    );
 
     let sy = py + 39.0;
-    let cari_w = fonts.measure_width("Cari", 11.4, true) + 20.0;
+    let search_lbl = if en { "Search" } else { "Cari" };
+    let cari_w = fonts.measure_width(search_lbl, 11.4, true) + 22.0;
     let entry_w = (pw - cari_w - 8.0).max(80.0);
-    let entry_r = HitRect::new(px, sy, entry_w, 26.0);
+    let entry_r = HitRect::new(px, sy, entry_w, 27.0);
     let focused = ctx.focused_input == Some(InputField::PrayerSearch);
-    fill_round_rect(
+    fill_m3_surface_rect(
         pixmap,
         entry_r.x,
         entry_r.y,
         entry_r.w,
         entry_r.h,
-        8.5,
-        alpha_scale(if focused { (30, 30, 36, 255) } else { (24, 24, 27, 255) }, op),
+        13.5,
+        if focused { m3.surface_highest } else { m3.surface_high },
+        if focused { gt.surface_highest_a } else { gt.surface_high_a },
+        op,
+        gt.glass,
+        24,
     );
     hitmap.push(entry_r, UiAction::FocusInput(InputField::PrayerSearch));
 
     let placeholder = if !ctx.prayer_search_status.is_empty() && ctx.prayer_search_draft.is_empty() && !focused {
         ctx.prayer_search_status.as_str()
+    } else if en {
+        "Search city or district (e.g. Jakarta, London, Tokyo)…"
     } else {
         "Cari kota atau kecamatan (mis: Bandung, Coblong, Gubeng)…"
     };
     let (disp, col) = if ctx.prayer_search_draft.is_empty() && !focused {
-        (placeholder, (120, 120, 132, 220))
+        (placeholder, rgba_u8(m3.on_surface_variant, 205))
     } else {
-        (ctx.prayer_search_draft.as_str(), (244, 244, 245, 255))
+        (ctx.prayer_search_draft.as_str(), rgba_u8(m3.on_surface, 255))
     };
-    let tw = fonts.draw_text_centered_y(pixmap, entry_r.x + 11.0, entry_r.y + entry_r.h * 0.5, disp, 11.8, false, alpha_scale(col, op), Some(entry_w - 22.0));
+    let tw = fonts.draw_text_centered_y(
+        pixmap,
+        entry_r.x + 12.0,
+        entry_r.y + entry_r.h * 0.5,
+        disp,
+        11.8,
+        false,
+        alpha_scale(col, op),
+        Some(entry_w - 24.0),
+    );
     if focused && ctx.cursor_blink.sin() >= 0.0 {
-        let cx = (entry_r.x + 11.0 + tw + 1.0).min(entry_r.x + entry_w - 8.0);
-        draw_line(pixmap, cx, entry_r.y + 5.5, cx, entry_r.y + 20.5, 1.5, alpha_scale((52, 211, 153, 255), op));
+        let cx = (entry_r.x + 12.0 + tw + 1.0).min(entry_r.x + entry_w - 10.0);
+        draw_line(
+            pixmap,
+            cx,
+            entry_r.y + 6.0,
+            cx,
+            entry_r.y + 21.0,
+            1.6,
+            alpha_scale(rgba_u8(m3.primary, 255), op),
+        );
     }
-    draw_pill_btn(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, sy + 0.5, "Cari", true, op, UiAction::PrayerSearchSubmit);
+    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, px + entry_w + 8.0, sy + 0.5, 26.0, 11.0, 11.4, search_lbl, true, op, UiAction::PrayerSearchSubmit);
 
     let count = ps.prayers.len().max(1);
-    let gap = 6.0;
+    let gap = 5.0;
     let card_w = (pw - gap * (count as f32 - 1.0)) / count as f32;
-    let card_y = sy + 35.0;
+    let card_y = sy + 36.0;
     let card_h = (y + h - card_y - 10.0).clamp(48.0, 68.0);
 
     for (i, (name, time_str, _)) in ps.prayers.iter().enumerate() {
         let cx = px + i as f32 * (card_w + gap);
         let is_next = name.eq_ignore_ascii_case(&ps.next_prayer_name);
-        let bg = if is_next { (16, 185, 129, 46) } else { (24, 24, 27, 255) };
-        fill_round_rect(pixmap, cx, card_y, card_w, card_h, 11.0, alpha_scale(bg, op));
+        let (bg, bg_a) = if is_next {
+            (m3.primary_container, gt.container_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        fill_m3_surface_rect(pixmap, cx, card_y, card_w, card_h, 15.0, bg, bg_a, op, gt.glass, if is_next { 36 } else { 20 });
+        if is_next {
+            // Subtle active top pill indicator inside upcoming prayer card
+            fill_round_rect(
+                pixmap,
+                cx + card_w * 0.5 - 10.0,
+                card_y + 5.0,
+                20.0,
+                3.0,
+                1.5,
+                alpha_scale(rgba_u8(m3.primary, 240), op),
+            );
+        }
 
-        let nw = fonts.measure_width(name, 11.0, true);
-        let ncol = if is_next { (52, 211, 153, 255) } else { (161, 161, 170, 230) };
-        fonts.draw_text_centered_y(pixmap, cx + ((card_w - nw) * 0.5).max(3.0), card_y + card_h * 0.34, name, 11.0, true, alpha_scale(ncol, op), Some(card_w - 6.0));
+        let disp_name = prayer_display_name(name, en);
+        let nw = fonts.measure_width(disp_name, 10.8, true);
+        let ncol = if is_next { m3.on_primary_container } else { m3.on_surface_variant };
+        fonts.draw_text_centered_y(
+            pixmap,
+            cx + ((card_w - nw) * 0.5).max(3.0),
+            card_y + card_h * 0.38,
+            disp_name,
+            10.8,
+            true,
+            alpha_scale(rgba_u8(ncol, 245), op),
+            Some(card_w - 6.0),
+        );
 
         let t_w = fonts.measure_width(time_str, 13.8, true);
-        fonts.draw_text_centered_y(pixmap, cx + ((card_w - t_w) * 0.5).max(3.0), card_y + card_h * 0.70, time_str, 13.8, true, alpha_scale((244, 244, 245, 255), op), None);
+        let tcol = if is_next { m3.on_primary_container } else { m3.on_surface };
+        fonts.draw_text_centered_y(
+            pixmap,
+            cx + ((card_w - t_w) * 0.5).max(3.0),
+            card_y + card_h * 0.72,
+            time_str,
+            13.8,
+            true,
+            alpha_scale(rgba_u8(tcol, 255), op),
+            None,
+        );
     }
 }
 
@@ -3312,90 +4681,521 @@ fn draw_page_settings(
     h: f32,
     op: f32,
 ) {
-    fill_round_rect(pixmap, x, y, w, h, 14.0, alpha_scale((17, 17, 20, 255), op));
-    let px = x + 14.0;
-    let py = y + 10.0;
-    let pw = (w - 28.0).max(80.0);
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx(ctx);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let px = x + 15.0;
+    let py = y + 9.0;
+    let pw = (w - 30.0).max(80.0);
+    let pal = resolve_accent_palette(&ctx.app_state.accent_color);
+    let en = is_english(&ctx.app_state.language);
+    let cur_theme = ctx.app_state.resolved_theme();
 
-    fonts.draw_text_centered_y(pixmap, px, py + 7.0, "PENGATURAN ARWILAND", 10.8, true, alpha_scale((52, 211, 153, 255), op), None);
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        py + 7.0,
+        if en { "ARWILAND SETTINGS" } else { "PENGATURAN ARWILAND" },
+        10.6,
+        true,
+        alpha_scale(rgba_u8(m3.primary, 255), op),
+        None,
+    );
     let m = &ctx.cached_metrics;
     let sys_txt = format!(
         "CPU {:.0}%  •  RAM {:.1}/{:.0}GB  •  Vol {}%",
         m.cpu_usage, m.ram_used_gb, m.ram_total_gb, ctx.cur_volume_pct
     );
-    let sw = fonts.measure_width(&sys_txt, 10.8, false);
-    fonts.draw_text_centered_y(pixmap, px + pw - sw, py + 7.0, &sys_txt, 10.8, false, alpha_scale((161, 161, 170, 220), op), None);
+    let sw = fonts.measure_width(&sys_txt, 10.6, false);
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + pw - sw,
+        py + 7.0,
+        &sys_txt,
+        10.6,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface_variant, 230), op),
+        None,
+    );
 
-    let col_gap = 12.0;
+    // 3-Option Theme Style Selector (Classic | Material 3 | M3 Glass)
+    let theme_y = py + 19.0;
+    let theme_h = 30.0;
+    let theme_cy = theme_y + theme_h * 0.5;
+    fill_m3_surface_corners(
+        pixmap,
+        px,
+        theme_y,
+        pw,
+        theme_h,
+        (14.0, 14.0, 5.0, 5.0),
+        m3.surface,
+        gt.surface_a,
+        op,
+        gt.glass,
+        22,
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + 12.0,
+        theme_cy,
+        if en { "Theme Style" } else { "Gaya Tema" },
+        11.6,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface, 245), op),
+        None,
+    );
+    let theme_opts = [
+        ("CLASSIC", UiTheme::Classic, (10.5, 4.0, 4.0, 10.5)),
+        ("MATERIAL 3", UiTheme::Material3, (4.0, 4.0, 4.0, 4.0)),
+        ("M3 GLASS", UiTheme::Material3Glass, (4.0, 10.5, 10.5, 4.0)),
+    ];
+    let t_btn_h = 21.0;
+    let t_btn_y = theme_cy - t_btn_h * 0.5;
+    let t_gap = 2.5;
+    let t_widths: Vec<f32> = theme_opts
+        .iter()
+        .map(|(lbl, _, _)| (fonts.measure_width(lbl, 10.0, true) + 18.0).max(66.0))
+        .collect();
+    let total_t_w: f32 = t_widths.iter().sum::<f32>() + t_gap * 2.0;
+    let mut tx = px + pw - total_t_w - 7.0;
+    for ((lbl, th, corners), bw) in theme_opts.iter().zip(t_widths.iter()) {
+        draw_m3_btn_corners(
+            pixmap,
+            fonts,
+            ctx,
+            hitmap,
+            tx,
+            t_btn_y,
+            t_btn_h,
+            9.0,
+            10.0,
+            lbl,
+            if cur_theme == *th { M3BtnStyle::Filled } else { M3BtnStyle::Tonal },
+            *corners,
+            &m3,
+            op,
+            UiAction::SettingSelectTheme(*th),
+        );
+        tx += *bw + t_gap;
+    }
+
+    // Material You Dynamic Color + Accent Swatch Card
+    let acc_y = theme_y + theme_h + 2.5;
+    let acc_h = 30.0;
+    let acc_cy = acc_y + acc_h * 0.5;
+    fill_m3_surface_corners(
+        pixmap,
+        px,
+        acc_y,
+        pw,
+        acc_h,
+        (5.0, 5.0, 14.0, 14.0),
+        m3.surface,
+        gt.surface_a,
+        op,
+        gt.glass,
+        22,
+    );
+    let acc_lbl = if en { "Color" } else { "Warna" };
+    let lbl_w = fonts.draw_text_centered_y(
+        pixmap,
+        px + 12.0,
+        acc_cy,
+        acc_lbl,
+        11.6,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface, 245), op),
+        None,
+    );
+
+    // 1-click Album-Art Dynamic Color (Material You) Toggle Chip
+    let dyn_lbl = if ctx.app_state.dynamic_color {
+        if en { "DYNAMIC ON" } else { "DINAMIS" }
+    } else if en {
+        "DYNAMIC"
+    } else {
+        "DINAMIS"
+    };
+    let dyn_x = px + 18.0 + lbl_w;
+    let dyn_w = draw_m3_btn_corners(
+        pixmap,
+        fonts,
+        ctx,
+        hitmap,
+        dyn_x,
+        acc_cy - 10.0,
+        20.0,
+        9.0,
+        9.8,
+        dyn_lbl,
+        if ctx.app_state.dynamic_color { M3BtnStyle::Filled } else { M3BtnStyle::Tonal },
+        (10.0, 10.0, 10.0, 10.0),
+        &m3,
+        op,
+        UiAction::SettingToggleDynamicColor,
+    );
+
+    let active_lbl = if ctx.app_state.dynamic_color && ctx.cached_media.has_player && ctx.album_art.is_some() {
+        "ALBUM"
+    } else {
+        pal.display_label(&ctx.app_state.language)
+    };
+    let badge_w = fonts.measure_width(active_lbl, 9.8, true) + 14.0;
+    let badge_x = dyn_x + dyn_w + 6.0;
+    fill_round_rect(
+        pixmap,
+        badge_x,
+        acc_cy - 9.0,
+        badge_w,
+        18.0,
+        9.0,
+        alpha_scale(rgba_u8(m3.primary_container, gt.container_a), op),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        badge_x + 7.0,
+        acc_cy,
+        active_lbl,
+        9.8,
+        true,
+        alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
+        None,
+    );
+
+    let swatch_stride = 22.0f32;
+    let swatch_r = 7.0f32;
+    let total_sw_w = (ACCENT_PRESETS.len() as f32 - 1.0) * swatch_stride + swatch_r * 2.0;
+    let mut sx = px + pw - total_sw_w - 11.0 + swatch_r;
+    for (idx, preset) in ACCENT_PRESETS.iter().enumerate() {
+        let hit = HitRect::new(sx - 10.0, acc_cy - 11.0, 20.0, 22.0);
+        let selected = !ctx.app_state.dynamic_color
+            && preset.id.eq_ignore_ascii_case(&ctx.app_state.accent_color);
+        let hovered = hit.contains(ctx.hover_x, ctx.hover_y);
+        if selected {
+            stroke_circle(pixmap, sx, acc_cy, swatch_r + 2.6, 1.7, alpha_scale(rgba_u8(m3.on_surface, 250), op));
+        } else if hovered {
+            stroke_circle(pixmap, sx, acc_cy, swatch_r + 2.2, 1.3, alpha_scale(rgba_u8(m3.outline, 200), op));
+        }
+        let r_draw = if selected { swatch_r - 0.6 } else { swatch_r };
+        fill_circle(
+            pixmap,
+            sx,
+            acc_cy,
+            r_draw,
+            alpha_scale((preset.light.0, preset.light.1, preset.light.2, 255), op),
+        );
+        hitmap.push(hit, UiAction::SettingSelectAccent(idx));
+        sx += swatch_stride;
+    }
+
+    let col_gap = 10.0;
     let col_w = (pw - col_gap) * 0.5;
     let st = &ctx.app_state;
     let pos_lbl = if st.island_position == "bottom" {
-        "BAWAH".to_string()
+        if en { "BOTTOM".to_string() } else { "BAWAH".to_string() }
+    } else if en {
+        "TOP".to_string()
     } else {
         "ATAS".to_string()
     };
 
-    let row_h = 34.0;
-    let row_stride = 38.0;
+    // Material 3 Expressive Grouped List Rows (`14px` outer / `5px` inner, `2.5px` gap)
+    let row_h = 29.5;
+    let row_gap = 2.5;
+    let row_stride = row_h + row_gap;
+    let btn_h = 21.5;
+    let btn_y_off = (row_h - btn_h) * 0.5;
+    let list_top = acc_y + acc_h + 7.0;
 
-    let left_rows: [(&str, String, UiAction); 5] = [
-        ("Gaya Island", st.island_style.to_uppercase(), UiAction::SettingCycleIslandStyle),
-        ("Posisi", pos_lbl, UiAction::SettingTogglePosition),
-        ("Animasi", st.anim_preset.to_uppercase(), UiAction::SettingCycleAnimPreset),
-        ("Hover Expand", if st.hover_expand { "AKTIF".into() } else { "KLIK".into() }, UiAction::SettingToggleHoverExpand),
-        ("Notifikasi", if st.notif_enabled { "AKTIF".into() } else { "MATI".into() }, UiAction::SettingToggleNotif),
+    let left_pill_rows: [(&str, String, UiAction); 4] = [
+        (
+            if en { "Language" } else { "Bahasa" },
+            if en { "ENGLISH".into() } else { "INDONESIA".into() },
+            UiAction::SettingToggleLanguage,
+        ),
+        (
+            if en { "Island Style" } else { "Gaya Island" },
+            st.island_style.to_uppercase(),
+            UiAction::SettingCycleIslandStyle,
+        ),
+        (
+            if en { "Position" } else { "Posisi" },
+            pos_lbl,
+            UiAction::SettingTogglePosition,
+        ),
+        (
+            if en { "Animation" } else { "Animasi" },
+            st.anim_preset.to_uppercase(),
+            UiAction::SettingCycleAnimPreset,
+        ),
     ];
 
-    let mut ry = py + 21.0;
-    for (label, val, act) in left_rows {
-        fill_round_rect(pixmap, px, ry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-        fonts.draw_text_centered_y(pixmap, px + 11.0, ry + row_h * 0.5, label, 11.8, false, alpha_scale((228, 228, 231, 240), op), None);
-        let bw = (fonts.measure_width(&val, 11.0, true) + 18.0).max(48.0);
-        draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, px + col_w - bw - 6.0, ry + 5.0, 24.0, 9.0, 11.0, &val, false, op, act);
+    let mut ry = list_top;
+    for (idx, (label, val, act)) in left_pill_rows.iter().enumerate() {
+        let corners = grouped_corners(idx, 6, 14.0, 5.0);
+        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, m3.surface, gt.surface_a, op, gt.glass, 20);
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + 12.0,
+            ry + row_h * 0.5,
+            label,
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        let tw = fonts.measure_width(val, 10.2, true);
+        let bw = (tw + 18.0).max(26.0);
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, px + col_w - bw - 7.0, ry + btn_y_off, btn_h, 9.0, 10.2,
+            val, M3BtnStyle::Tonal, (10.75, 10.75, 10.75, 10.75), &m3, op, *act,
+        );
         ry += row_stride;
     }
 
+    // Left bottom 2 rows: Authentic Material 3 Toggle Switches (`Hover Expand` & `Notifications`)
+    let left_switches = [
+        ("Hover Expand", st.hover_expand, UiAction::SettingToggleHoverExpand),
+        (
+            if en { "Notifications" } else { "Notifikasi" },
+            st.notif_enabled,
+            UiAction::SettingToggleNotif,
+        ),
+    ];
+    for (s_i, (label, is_on, act)) in left_switches.iter().enumerate() {
+        let idx = 4 + s_i;
+        let corners = grouped_corners(idx, 6, 14.0, 5.0);
+        let row_r = HitRect::new(px, ry, col_w, row_h);
+        let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
+        let (bg, bg_a) = if hov {
+            (m3.surface_high, gt.surface_high_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, bg, bg_a, op, gt.glass, 20);
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + 12.0,
+            ry + row_h * 0.5,
+            label,
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        draw_m3_switch(pixmap, px + col_w - 44.0, ry + (row_h - 20.0) * 0.5, *is_on, hov, &m3, op);
+        hitmap.push(row_r, *act);
+        ry += row_stride;
+    }
+
+    // RIGHT COLUMN (6 grouped M3 rows)
     let rx = px + col_w + col_gap;
-    let mut rry = py + 21.0;
+    let mut rry = list_top;
 
-    // Provider Lirik row: `<` [PROVIDER] `>` so user can cycle all 12 providers forward or backward
-    fill_round_rect(pixmap, rx, rry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-    fonts.draw_text_centered_y(pixmap, rx + 11.0, rry + row_h * 0.5, "Provider Lirik", 11.6, false, alpha_scale((228, 228, 231, 240), op), None);
-    let prov_lbl = lyric_provider_label(&st.lyric_provider);
-    let w_next = (fonts.measure_width(">", 11.0, true) + 12.0).max(28.0);
-    let w_prev = (fonts.measure_width("<", 11.0, true) + 12.0).max(28.0);
-    let prov_tr = fonts.truncate_to_width(prov_lbl, 10.2, true, 96.0);
-    let w_prov = (fonts.measure_width(&prov_tr, 10.2, true) + 14.0).max(28.0);
-    let next_x = rx + col_w - w_next - 6.0;
-    let prov_x = next_x - w_prov - 4.0;
-    let prev_x = prov_x - w_prev - 4.0;
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, prev_x, rry + 5.0, 24.0, 6.0, 11.0, "<", false, op, UiAction::SettingCycleLyricProvider(-1));
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, prov_x, rry + 5.0, 24.0, 7.0, 10.2, &prov_tr, false, op, UiAction::SettingCycleLyricProvider(1));
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, next_x, rry + 5.0, 24.0, 6.0, 11.0, ">", false, op, UiAction::SettingCycleLyricProvider(1));
-    rry += row_stride;
+    // Row 0: Prayer / Jadwal Sholat M3 Switch
+    {
+        let row_r = HitRect::new(rx, rry, col_w, row_h);
+        let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
+        let (bg, bg_a) = if hov {
+            (m3.surface_high, gt.surface_high_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        fill_m3_surface_corners(
+            pixmap, rx, rry, col_w, row_h, grouped_corners(0, 6, 14.0, 5.0),
+            bg, bg_a, op, gt.glass, 20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 12.0,
+            rry + row_h * 0.5,
+            if en { "Prayer Times" } else { "Jadwal Sholat" },
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        draw_m3_switch(pixmap, rx + col_w - 44.0, rry + (row_h - 20.0) * 0.5, st.prayer_enabled, hov, &m3, op);
+        hitmap.push(row_r, UiAction::SettingTogglePrayer);
+        rry += row_stride;
+    }
 
-    // Gaya Lirik row
-    let style_val = st.lyric_style.replace('_', " ").to_uppercase();
-    fill_round_rect(pixmap, rx, rry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-    fonts.draw_text_centered_y(pixmap, rx + 11.0, rry + row_h * 0.5, "Gaya Lirik", 11.8, false, alpha_scale((228, 228, 231, 240), op), None);
-    let bw = (fonts.measure_width(&style_val, 10.6, true) + 16.0).max(52.0);
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - bw - 6.0, rry + 5.0, 24.0, 8.0, 10.6, &style_val, false, op, UiAction::SettingCycleLyricStyle);
-    rry += row_stride;
+    // Row 1: Lyric Provider Connected M3 Stepper (`<` [PROV] `>`)
+    {
+        fill_m3_surface_corners(
+            pixmap, rx, rry, col_w, row_h, grouped_corners(1, 6, 14.0, 5.0),
+            m3.surface, gt.surface_a, op, gt.glass, 20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 12.0,
+            rry + row_h * 0.5,
+            if en { "Lyric Provider" } else { "Provider Lirik" },
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        let prov_lbl = lyric_provider_label(&st.lyric_provider);
+        let w_next = (fonts.measure_width(">", 10.6, true) + 12.0).max(26.0);
+        let w_prev = (fonts.measure_width("<", 10.6, true) + 12.0).max(26.0);
+        let prov_tr = fonts.truncate_to_width(prov_lbl, 9.8, true, 92.0);
+        let w_prov = (fonts.measure_width(&prov_tr, 9.8, true) + 14.0).max(26.0);
+        let next_x = rx + col_w - w_next - 7.0;
+        let prov_x = next_x - w_prov - 2.5;
+        let prev_x = prov_x - w_prev - 2.5;
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, prev_x, rry + btn_y_off, btn_h, 6.0, 10.6, "<",
+            M3BtnStyle::Tonal, (10.75, 4.0, 4.0, 10.75), &m3, op, UiAction::SettingCycleLyricProvider(-1),
+        );
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, prov_x, rry + btn_y_off, btn_h, 7.0, 9.8, &prov_tr,
+            M3BtnStyle::Tonal, (4.0, 4.0, 4.0, 4.0), &m3, op, UiAction::SettingCycleLyricProvider(1),
+        );
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, next_x, rry + btn_y_off, btn_h, 6.0, 10.6, ">",
+            M3BtnStyle::Tonal, (4.0, 10.75, 10.75, 4.0), &m3, op, UiAction::SettingCycleLyricProvider(1),
+        );
+        rry += row_stride;
+    }
 
-    fill_round_rect(pixmap, rx, rry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-    fonts.draw_text_centered_y(pixmap, rx + 11.0, rry + row_h * 0.5, &format!("Lebar ({}px)", st.compact_width), 11.8, false, alpha_scale((228, 228, 231, 240), op), None);
-    let w_plus = draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0, rry + 5.0, 24.0, 8.0, 12.0, "+", false, op, UiAction::SettingCompactWidth(20));
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0 - w_plus - 4.0, rry + 5.0, 24.0, 8.0, 12.0, "-", false, op, UiAction::SettingCompactWidth(-20));
-    rry += row_stride;
+    // Row 2: Lyric Style
+    {
+        let style_val = st.lyric_style.replace('_', " ").to_uppercase();
+        fill_m3_surface_corners(
+            pixmap, rx, rry, col_w, row_h, grouped_corners(2, 6, 14.0, 5.0),
+            m3.surface, gt.surface_a, op, gt.glass, 20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 12.0,
+            rry + row_h * 0.5,
+            if en { "Lyric Style" } else { "Gaya Lirik" },
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        let bw = (fonts.measure_width(&style_val, 10.0, true) + 16.0).max(26.0);
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, rx + col_w - bw - 7.0, rry + btn_y_off, btn_h, 8.0, 10.0,
+            &style_val, M3BtnStyle::Tonal, (10.75, 10.75, 10.75, 10.75), &m3, op,
+            UiAction::SettingCycleLyricStyle,
+        );
+        rry += row_stride;
+    }
 
-    fill_round_rect(pixmap, rx, rry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-    fonts.draw_text_centered_y(pixmap, rx + 11.0, rry + row_h * 0.5, &format!("Jarak Y ({}px)", st.y_offset), 11.8, false, alpha_scale((228, 228, 231, 240), op), None);
-    let w_yp = draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0, rry + 5.0, 24.0, 8.0, 12.0, "+", false, op, UiAction::SettingYOffset(4));
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0 - w_yp - 4.0, rry + 5.0, 24.0, 8.0, 12.0, "-", false, op, UiAction::SettingYOffset(-4));
-    rry += row_stride;
+    // Rows 3..5: Connected M3 `-` / `+` Steppers (Width, Y Offset, Lyric Offset)
+    let steppers = [
+        (
+            if en { format!("Width ({}px)", st.compact_width) } else { format!("Lebar ({}px)", st.compact_width) },
+            UiAction::SettingCompactWidth(-20),
+            UiAction::SettingCompactWidth(20),
+        ),
+        (
+            if en { format!("Y Offset ({}px)", st.y_offset) } else { format!("Jarak Y ({}px)", st.y_offset) },
+            UiAction::SettingYOffset(-4),
+            UiAction::SettingYOffset(4),
+        ),
+        (
+            format!("Offset ({}ms)", st.lyric_offset_ms),
+            UiAction::SettingLyricOffset(-100),
+            UiAction::SettingLyricOffset(100),
+        ),
+    ];
+    for (s_i, (lbl, act_minus, act_plus)) in steppers.iter().enumerate() {
+        let idx = 3 + s_i;
+        fill_m3_surface_corners(
+            pixmap, rx, rry, col_w, row_h, grouped_corners(idx, 6, 14.0, 5.0),
+            m3.surface, gt.surface_a, op, gt.glass, 20,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 12.0,
+            rry + row_h * 0.5,
+            lbl,
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        let w_plus = (fonts.measure_width("+", 11.6, true) + 16.0).max(26.0);
+        let w_minus = (fonts.measure_width("-", 11.6, true) + 16.0).max(26.0);
+        let plus_x = rx + col_w - w_plus - 7.0;
+        let minus_x = plus_x - w_minus - 2.5;
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, minus_x, rry + btn_y_off, btn_h, 8.0, 11.6, "-",
+            M3BtnStyle::Tonal, (10.75, 4.0, 4.0, 10.75), &m3, op, *act_minus,
+        );
+        draw_m3_btn_corners(
+            pixmap, fonts, ctx, hitmap, plus_x, rry + btn_y_off, btn_h, 8.0, 11.6, "+",
+            M3BtnStyle::Tonal, (4.0, 10.75, 10.75, 4.0), &m3, op, *act_plus,
+        );
+        rry += row_stride;
+    }
+}
 
-    fill_round_rect(pixmap, rx, rry, col_w, row_h, 9.5, alpha_scale((22, 22, 26, 255), op));
-    fonts.draw_text_centered_y(pixmap, rx + 11.0, rry + row_h * 0.5, &format!("Offset ({}ms)", st.lyric_offset_ms), 11.8, false, alpha_scale((228, 228, 231, 240), op), None);
-    let w_p2 = draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0, rry + 5.0, 24.0, 8.0, 12.0, "+", false, op, UiAction::SettingLyricOffset(100));
-    draw_pill_btn_sized(pixmap, fonts, ctx, hitmap, rx + col_w - 36.0 - w_p2 - 4.0, rry + 5.0, 24.0, 8.0, 12.0, "-", false, op, UiAction::SettingLyricOffset(-100));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prayer::{calculate_prayer_schedule_for_region, INDONESIAN_CITIES};
+    use crate::runtime::{CANVAS_HEIGHT, EXPANDED_W};
+    use crate::state::AppState;
+
+    fn make_ctx(theme: UiTheme) -> RuntimeContext {
+        let mut st = AppState::default();
+        st.ui_theme = theme.as_str().to_string();
+        let reg = INDONESIAN_CITIES[0].to_region();
+        let prayer = calculate_prayer_schedule_for_region(&reg);
+        let mut ctx = RuntimeContext::new(st, prayer, vec![reg]);
+        ctx.expanded = true;
+        ctx.active_tab = ActiveTab::Settings;
+        ctx.cur_w = EXPANDED_W;
+        ctx.cur_h = ctx.compute_tab_expanded_h();
+        ctx.expanded_target_h = ctx.cur_h;
+        ctx
+    }
+
+    #[test]
+    fn all_three_themes_render_settings_with_theme_buttons_and_expected_alpha() {
+        let mut fonts = FontEngine::load().expect("FontEngine::load failed");
+        let mut pixmap = Pixmap::new(CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32).unwrap();
+        let mut hitmap = UiHitMap::default();
+
+        for theme in [UiTheme::Classic, UiTheme::Material3, UiTheme::Material3Glass] {
+            let ctx = make_ctx(theme);
+            let active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+            assert!(active_h >= 380, "expected full settings height, got {active_h}");
+
+            // Every theme must expose all 3 theme switcher buttons in Settings hitmap
+            for target in [UiTheme::Classic, UiTheme::Material3, UiTheme::Material3Glass] {
+                assert!(
+                    hitmap
+                        .items
+                        .iter()
+                        .any(|(_, act)| *act == UiAction::SettingSelectTheme(target)),
+                    "theme {:?} missing selector button for {:?}",
+                    theme,
+                    target
+                );
+            }
+
+            // Sample shell pixel inside the island top bar margin (x=center-180, y=4)
+            let sx = (CANVAS_WIDTH / 2 - 180) as usize;
+            let sy = 4usize;
+            let a = pixmap.data()[(sy * CANVAS_WIDTH as usize + sx) * 4 + 3];
+            match theme {
+                UiTheme::Classic | UiTheme::Material3 => {
+                    assert_eq!(a, 255, "{:?} shell must be opaque", theme);
+                }
+                UiTheme::Material3Glass => {
+                    assert!(
+                        (120..=210).contains(&a),
+                        "Material3Glass shell alpha must be translucent glass, got {a}"
+                    );
+                }
+            }
+        }
+    }
 }

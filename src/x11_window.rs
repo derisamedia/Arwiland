@@ -1,13 +1,16 @@
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, InputFocus, PropMode, Rectangle,
-    StackMode, VisualClass, WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, InputFocus, MapState, PropMode,
+    Rectangle, StackMode, VisualClass, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -28,6 +31,139 @@ pub enum WindowEvent {
     KeyEscape,
 }
 
+pub struct SingleInstanceGuard {
+    _file: File,
+}
+
+pub fn is_autostart_launch() -> bool {
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    if let Ok(df) = std::env::var("GIO_LAUNCHED_DESKTOP_FILE") {
+        if df.contains("/autostart/") {
+            return true;
+        }
+    }
+    false
+}
+
+fn lock_file_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("arwiland.lock");
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/arwiland-{}.lock", uid))
+}
+
+/// Ensures only one Arwiland instance runs per user session on Linux.
+/// - On `--autostart`: exits cleanly if another instance is already active.
+/// - On interactive launch (e.g. clicking app launcher): cleanly replaces any stuck/old instance.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let path = lock_file_path();
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+
+    let try_lock = |f: &File| -> bool {
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    };
+
+    if !try_lock(&file) {
+        if is_autostart_launch() {
+            return None;
+        }
+        // Interactive relaunch: ask existing instance to exit cleanly so the fresh window appears
+        let mut content = String::new();
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.read_to_string(&mut content);
+        if let Ok(old_pid) = content.trim().parse::<libc::pid_t>() {
+            let my_pid = unsafe { libc::getpid() };
+            if old_pid > 1 && old_pid != my_pid {
+                unsafe {
+                    libc::kill(old_pid, libc::SIGTERM);
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut acquired = false;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+            if try_lock(&file) {
+                acquired = true;
+                break;
+            }
+        }
+        if !acquired {
+            return None;
+        }
+    }
+
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = write!(file, "{}", unsafe { libc::getpid() });
+    let _ = file.flush();
+
+    Some(SingleInstanceGuard { _file: file })
+}
+
+fn is_gnome_desktop() -> bool {
+    for key in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(val) = std::env::var(key) {
+            if val.to_ascii_lowercase().contains("gnome") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gnome_shell_mode() -> Option<String> {
+    let conn = zbus::blocking::Connection::session().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Shell"),
+            "/org/gnome/Shell",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.gnome.Shell", "Mode"),
+        )
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    val.try_into().ok()
+}
+
+/// On Fedora / GNOME 46+ Wayland sessions, `gnome-session-service` ignores `X-GNOME-Autostart-Delay`
+/// and launches autostart apps 2-3 seconds BEFORE GNOME Shell finishes loading themes/extensions
+/// and firing `startup-complete`. Connecting to X11 too early triggers on-demand XWayland mid-boot
+/// and leaves override-redirect overlay windows unattached/invisible in Mutter.
+fn wait_for_session_ready_before_x11() {
+    if is_gnome_desktop() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Some(mode) = gnome_shell_mode() {
+                if mode == "user" {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        // Allow GNOME Shell to finish loading user theme, extensions, and `startup-complete`
+        // before triggering on-demand XWayland and mapping an override-redirect overlay.
+        thread::sleep(Duration::from_millis(3200));
+    } else {
+        // Non-GNOME autostart (KDE, XFCE, Hyprland, etc.): brief settle for panel & compositor.
+        thread::sleep(Duration::from_millis(2500));
+    }
+}
+
 pub struct X11OverlayWindow {
     conn: RustConnection,
     screen_num: usize,
@@ -35,16 +171,18 @@ pub struct X11OverlayWindow {
     gc: u32,
     pub width: u16,
     pub height: u16,
+    refresh_hz: u32,
     is_bottom: bool,
     y_offset: i32,
     prev_blit_h: u16,
+    autostart: bool,
     min_keycode: u8,
     keysyms_per_keycode: u8,
     keysyms: Vec<u32>,
 }
 
 fn connect_x11_with_retry() -> Result<(RustConnection, usize), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match RustConnection::connect(None) {
             Ok(pair) => return Ok(pair),
@@ -64,7 +202,12 @@ fn connect_x11_with_retry() -> Result<(RustConnection, usize), String> {
     }
 }
 
-fn is_compositor_and_wm_ready(conn: &RustConnection, screen_num: usize, root: u32) -> bool {
+fn is_compositor_and_wm_ready(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: u32,
+    require_xsettings: bool,
+) -> bool {
     let cm_name = format!("_NET_WM_CM_S{}", screen_num);
     let has_cm = intern(conn, cm_name.as_bytes())
         .and_then(|atom| conn.get_selection_owner(atom).ok())
@@ -81,18 +224,40 @@ fn is_compositor_and_wm_ready(conn: &RustConnection, screen_num: usize, root: u3
         .map(|r| !r.value.is_empty())
         .unwrap_or(false);
 
-    has_cm && has_wm
+    if !(has_cm && has_wm) {
+        return false;
+    }
+
+    if require_xsettings {
+        let xs_name = format!("_XSETTINGS_S{}", screen_num);
+        let has_xs = intern(conn, xs_name.as_bytes())
+            .and_then(|atom| conn.get_selection_owner(atom).ok())
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner != 0)
+            .unwrap_or(false);
+        return has_xs;
+    }
+
+    true
 }
 
-fn wait_for_desktop_ready(conn: &RustConnection, screen_num: usize, root: u32) {
-    if is_compositor_and_wm_ready(conn, screen_num, root) {
+fn wait_for_desktop_ready(conn: &RustConnection, screen_num: usize, root: u32, autostart: bool) {
+    let check_xsettings = is_gnome_desktop() && autostart;
+    if is_compositor_and_wm_ready(conn, screen_num, root, check_xsettings) {
+        if autostart {
+            // Even when XWayland socket-activation already initialized Mutter's X11 WM during
+            // connect(), give Mutter a brief moment to finish wiring XWayland services.
+            thread::sleep(Duration::from_millis(600));
+        }
         return;
     }
-    // We caught the session mid-login (e.g. systemd-xdg-autostart before Mutter/XWayland or picom is ready).
+    // We caught the session mid-login (e.g. XWayland / gsd-xsettings / picom still starting).
     let deadline = Instant::now() + Duration::from_secs(8);
+    let xsettings_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(200));
-        if is_compositor_and_wm_ready(conn, screen_num, root) {
+        let need_xs = check_xsettings && Instant::now() < xsettings_deadline;
+        if is_compositor_and_wm_ready(conn, screen_num, root, need_xs) {
             // Brief settle time so GNOME Shell / panel finishes its initial mapping before we map on top
             thread::sleep(Duration::from_millis(600));
             return;
@@ -102,6 +267,11 @@ fn wait_for_desktop_ready(conn: &RustConnection, screen_num: usize, root: u32) {
 
 impl X11OverlayWindow {
     pub fn new(width: u16, height: u16, is_bottom: bool, y_offset: i32) -> Result<Self, String> {
+        let autostart = is_autostart_launch();
+        if autostart {
+            wait_for_session_ready_before_x11();
+        }
+
         let (conn, screen_num) = connect_x11_with_retry()?;
         let setup = conn.setup();
         let min_keycode = setup.min_keycode;
@@ -111,7 +281,7 @@ impl X11OverlayWindow {
 
         // Wait for WM + X11/XWayland compositor on early login startup so the 32-bit ARGB
         // override_redirect overlay isn't dropped or hidden behind the desktop shell.
-        wait_for_desktop_ready(&conn, screen_num, root);
+        wait_for_desktop_ready(&conn, screen_num, root, autostart);
 
         let argb_visual = screen
             .allowed_depths
@@ -131,7 +301,7 @@ impl X11OverlayWindow {
         conn.create_colormap(ColormapAlloc::NONE, cmap, root, argb_visual)
             .map_err(|e| format!("create_colormap failed: {e}"))?;
 
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) = detect_primary_monitor(&conn, root, screen);
         let y_off = y_offset.clamp(0, 64);
         let win_x = mon_x + ((mon_w - width as i32) / 2).max(0);
         let win_y = if is_bottom {
@@ -219,13 +389,19 @@ impl X11OverlayWindow {
             gc,
             width,
             height,
+            refresh_hz,
             is_bottom,
             y_offset: y_off,
             prev_blit_h: height,
+            autostart,
             min_keycode,
             keysyms_per_keycode,
             keysyms,
         })
+    }
+
+    pub fn is_autostart(&self) -> bool {
+        self.autostart
     }
 
     pub fn set_position(&mut self, is_bottom: bool, y_offset: i32) {
@@ -236,7 +412,9 @@ impl X11OverlayWindow {
 
         let screen = &self.conn.setup().roots[self.screen_num];
         let root = screen.root;
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&self.conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if is_bottom {
             mon_y + mon_h - self.height as i32 - y_off
@@ -253,13 +431,69 @@ impl X11OverlayWindow {
         let _ = self.conn.flush();
     }
 
-    /// Re-syncs primary monitor geometry, ensures the overlay window is mapped & stacked ABOVE,
-    /// and forces a full repaint on the next present (rescues early-login XWayland/WM races).
-    pub fn sync_monitor_and_raise(&mut self) {
+    /// Forces a real Unmap -> X11 roundtrip sync -> Map cycle so XWayland tears down any
+    /// stale/orphaned wl_surface created during early GNOME/Mutter login and associates a fresh
+    /// visible surface actor on top of the live compositor stage.
+    pub fn remap_and_raise(&mut self) {
         self.prev_blit_h = self.height;
         let screen = &self.conn.setup().roots[self.screen_num];
         let root = screen.root;
-        let (mon_x, mon_y, mon_w, mon_h) = detect_primary_monitor(&self.conn, root, screen);
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
+        let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
+        let win_y = if self.is_bottom {
+            mon_y + mon_h - self.height as i32 - self.y_offset
+        } else {
+            mon_y + self.y_offset
+        };
+
+        let _ = self.conn.unmap_window(self.win);
+        let _ = self.conn.flush();
+        // Synchronous roundtrip ensures XWayland finishes unrealizing the old surface before re-mapping
+        let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+        thread::sleep(Duration::from_millis(40));
+
+        set_ewmh_overlay_hints(&self.conn, self.win);
+        let _ = self.conn.configure_window(
+            self.win,
+            &ConfigureWindowAux::new()
+                .x(win_x)
+                .y(win_y)
+                .stack_mode(StackMode::ABOVE),
+        );
+        let _ = self.conn.map_window(self.win);
+        let _ = self.conn.configure_window(
+            self.win,
+            &ConfigureWindowAux::new()
+                .x(win_x)
+                .y(win_y)
+                .stack_mode(StackMode::ABOVE),
+        );
+        let _ = self.conn.flush();
+    }
+
+    /// Re-syncs primary monitor geometry, ensures the overlay window is mapped & stacked ABOVE,
+    /// and forces a full repaint on the next present (rescues early-login XWayland/WM races).
+    pub fn sync_monitor_and_raise(&mut self) {
+        let is_viewable = self
+            .conn
+            .get_window_attributes(self.win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.map_state == MapState::VIEWABLE)
+            .unwrap_or(false);
+        if !is_viewable {
+            self.remap_and_raise();
+            return;
+        }
+
+        self.prev_blit_h = self.height;
+        let screen = &self.conn.setup().roots[self.screen_num];
+        let root = screen.root;
+        let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
+            detect_primary_monitor(&self.conn, root, screen);
+        self.refresh_hz = refresh_hz;
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if self.is_bottom {
             mon_y + mon_h - self.height as i32 - self.y_offset
@@ -322,15 +556,11 @@ impl X11OverlayWindow {
         let _ = self.conn.flush();
     }
 
-    /// Swizzles RGBA -> BGRA in-place and blits the active region (plus full clear when shrinking).
-    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) {
+    /// Swizzles RGBA -> BGRA in-place and blits the exact dirty union `[prev_blit_h ∪ active_h]`
+    /// in as few atomic `put_image` requests as the X11 server's max request size permits.
+    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) -> bool {
         let clamped_active = active_h.min(self.height).max(1);
-        let blit_h = if clamped_active < self.prev_blit_h {
-            // When collapsing/shrinking, always blit full height so zero stale/shadow pixels ever linger
-            self.height
-        } else {
-            clamped_active.max(self.prev_blit_h).min(self.height)
-        };
+        let blit_h = clamped_active.max(self.prev_blit_h).min(self.height);
         self.prev_blit_h = clamped_active;
 
         let (y_start, y_end) = if self.is_bottom {
@@ -349,10 +579,12 @@ impl X11OverlayWindow {
             px.swap(0, 2);
         }
 
-        const STRIP_ROWS: u16 = 64;
+        let max_req = self.conn.maximum_request_bytes();
+        let strip_rows = ((max_req.saturating_sub(64)) / row_bytes)
+            .clamp(64, self.height as usize) as u16;
         let mut y = y_start;
         while y < y_end {
-            let h = STRIP_ROWS.min(y_end - y);
+            let h = strip_rows.min(y_end - y);
             let start = y as usize * row_bytes;
             let end = start + h as usize * row_bytes;
             let _ = self.conn.put_image(
@@ -370,29 +602,29 @@ impl X11OverlayWindow {
             y += h;
         }
         let _ = self.conn.flush();
+        true
     }
 
     pub fn refresh_rate_hz(&self) -> u32 {
-        60
+        self.refresh_hz
     }
 
     pub fn wait_events_us(&self, timeout_us: u64) {
         if timeout_us == 0 {
             return;
         }
-        let timeout_ms = ((timeout_us + 500) / 1000).max(1).min(i32::MAX as u64) as i32;
-        self.wait_events(timeout_ms);
-    }
-
-    pub fn wait_events(&self, timeout_ms: i32) {
         let fd = self.conn.stream().as_raw_fd();
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
+        let ts = libc::timespec {
+            tv_sec: (timeout_us / 1_000_000) as libc::time_t,
+            tv_nsec: ((timeout_us % 1_000_000) * 1_000) as libc::c_long,
+        };
         unsafe {
-            libc::poll(&mut pfd, 1, timeout_ms.max(0));
+            libc::ppoll(&mut pfd, 1, &ts, std::ptr::null());
         }
     }
 
@@ -451,7 +683,14 @@ impl X11OverlayWindow {
                 }
                 Event::EnterNotify(e) => out.push(WindowEvent::PointerEnter(e.event_x, e.event_y)),
                 Event::LeaveNotify(_) => out.push(WindowEvent::PointerLeave),
-                Event::MotionNotify(e) => out.push(WindowEvent::PointerMove(e.event_x, e.event_y)),
+                Event::MotionNotify(e) => {
+                    if let Some(WindowEvent::PointerMove(px, py)) = out.last_mut() {
+                        *px = e.event_x;
+                        *py = e.event_y;
+                    } else {
+                        out.push(WindowEvent::PointerMove(e.event_x, e.event_y));
+                    }
+                }
                 Event::ButtonPress(e) => {
                     out.push(WindowEvent::ButtonDown(e.detail, e.event_x, e.event_y))
                 }
@@ -469,11 +708,28 @@ impl X11OverlayWindow {
     }
 }
 
+fn mode_refresh_hz(res: &randr::GetScreenResourcesCurrentReply, mode_id: u32) -> u32 {
+    if let Some(m) = res.modes.iter().find(|m| m.id == mode_id) {
+        let denom = (m.htotal as u64) * (m.vtotal as u64);
+        if denom > 0 && m.dot_clock > 0 {
+            let hz = ((m.dot_clock as f64) / (denom as f64)).round() as u32;
+            if (30..=360).contains(&hz) {
+                return hz.clamp(60, 144);
+            }
+        }
+    }
+    60
+}
+
 fn detect_primary_monitor(
     conn: &RustConnection,
     root: u32,
     screen: &xproto::Screen,
-) -> (i32, i32, i32, i32) {
+) -> (i32, i32, i32, i32, u32) {
+    let res = randr::get_screen_resources_current(conn, root)
+        .ok()
+        .and_then(|c| c.reply().ok());
+
     if let Some(primary_reply) = randr::get_output_primary(conn, root)
         .ok()
         .and_then(|c| c.reply().ok())
@@ -490,11 +746,16 @@ fn detect_primary_monitor(
                         .and_then(|c| c.reply().ok())
                     {
                         if crtc.width > 0 && crtc.height > 0 {
+                            let hz = res
+                                .as_ref()
+                                .map(|r| mode_refresh_hz(r, crtc.mode))
+                                .unwrap_or(60);
                             return (
                                 crtc.x as i32,
                                 crtc.y as i32,
                                 crtc.width as i32,
                                 crtc.height as i32,
+                                hz,
                             );
                         }
                     }
@@ -503,21 +764,20 @@ fn detect_primary_monitor(
         }
     }
 
-    if let Some(res) = randr::get_screen_resources_current(conn, root)
-        .ok()
-        .and_then(|c| c.reply().ok())
-    {
+    if let Some(ref res) = res {
         for &crtc_id in &res.crtcs {
             if let Some(crtc) = randr::get_crtc_info(conn, crtc_id, res.config_timestamp)
                 .ok()
                 .and_then(|c| c.reply().ok())
             {
                 if crtc.width > 0 && crtc.height > 0 {
+                    let hz = mode_refresh_hz(res, crtc.mode);
                     return (
                         crtc.x as i32,
                         crtc.y as i32,
                         crtc.width as i32,
                         crtc.height as i32,
+                        hz,
                     );
                 }
             }
@@ -529,6 +789,7 @@ fn detect_primary_monitor(
         0,
         screen.width_in_pixels as i32,
         screen.height_in_pixels as i32,
+        60,
     )
 }
 

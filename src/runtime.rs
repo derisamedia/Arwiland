@@ -1,18 +1,20 @@
 use chrono::Local;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::album_art::AlbumArt;
-use crate::lyrics::{provider_accent, LyricWord};
+use crate::lyrics::LyricWord;
 use crate::mpris::{query_media_status, MediaStatus};
 use crate::notifications::IslandNotification;
 use crate::prayer::{PrayerRegion, PrayerSchedule};
-use crate::state::AppState;
+use crate::state::{
+    format_compact_idle_summary, is_english, resolve_accent_palette, AppState, M3Palette,
+};
 use crate::sysinfo::{CpuTracker, SystemMetrics};
 
 pub const CANVAS_WIDTH: i32 = 880;
-pub const CANVAS_HEIGHT: i32 = 340;
+pub const CANVAS_HEIGHT: i32 = 402;
 
 pub const COMPACT_H: f64 = 38.0;
 pub const VOL_OSD_W: f64 = 370.0;
@@ -78,6 +80,21 @@ impl Default for BgSharedData {
     }
 }
 
+static BG_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn bg_wake_pair() -> &'static (Mutex<u64>, Condvar) {
+    BG_WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Immediately wakes the background media poller (e.g. after Play/Pause/Next/Prev clicks).
+pub fn wake_background_monitor() {
+    let (lock, cvar) = bg_wake_pair();
+    if let Ok(mut gen) = lock.lock() {
+        *gen = gen.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
 pub fn spawn_background_monitor() -> Arc<Mutex<BgSharedData>> {
     let shared = Arc::new(Mutex::new(BgSharedData::default()));
     let shared_clone = shared.clone();
@@ -86,6 +103,8 @@ pub fn spawn_background_monitor() -> Arc<Mutex<BgSharedData>> {
         let mut cpu_tracker = CpuTracker::new();
         let mut last_metrics_at = Instant::now() - Duration::from_secs(5);
         let mut seq: u64 = 0;
+        let (wake_lock, wake_cvar) = bg_wake_pair();
+        let mut last_gen = 0u64;
 
         loop {
             let media = query_media_status();
@@ -109,7 +128,18 @@ pub fn spawn_background_monitor() -> Arc<Mutex<BgSharedData>> {
             }
 
             let sleep_ms = if is_playing { 350 } else { 800 };
-            thread::sleep(Duration::from_millis(sleep_ms));
+            if let Ok(guard) = wake_lock.lock() {
+                if *guard == last_gen {
+                    let (g2, _) = wake_cvar
+                        .wait_timeout(guard, Duration::from_millis(sleep_ms))
+                        .unwrap_or_else(|e| e.into_inner());
+                    last_gen = *g2;
+                } else {
+                    last_gen = *guard;
+                }
+            } else {
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
         }
     });
 
@@ -162,6 +192,7 @@ pub struct RuntimeContext {
     pub interp_pos_sec: f64,
     pub media_seek_dragging: bool,
     pub last_media_seek_at: Option<Instant>,
+    pub last_media_toggle_at: Option<Instant>,
 
     pub prev_prev_lyric: String,
     pub prev_lyric: String,
@@ -178,6 +209,11 @@ pub struct RuntimeContext {
     pub lyric_provider_badge: String,
     pub lyric_accent_rgb: (f64, f64, f64),
     pub wave_phase: f64,
+
+    // Material 3 Expressive animated color & morph state
+    pub cur_seed_rgb: [f32; 3],
+    pub play_morph: f32,
+    pub seek_wave_amp: f32,
 
     // Clock & Prayer
     pub clock_str: String,
@@ -230,12 +266,21 @@ impl RuntimeContext {
         prayer_region_options: Vec<PrayerRegion>,
     ) -> Self {
         let cw = app_state.compact_width.clamp(250, 420) as f64;
-        let accent = provider_accent(&app_state.lyric_provider);
+        let pal_init = resolve_accent_palette(&app_state.accent_color);
+        let accent = pal_init.rgb_f64();
+        let init_seed = [
+            pal_init.light.0 as f32,
+            pal_init.light.1 as f32,
+            pal_init.light.2 as f32,
+        ];
         let unread = app_state.notifications.iter().filter(|n| !n.read).count();
         let focus_secs = app_state.pomo_focus_mins.clamp(1, 180) * 60;
-        let next_prayer_summary = format!(
-            "{} {}",
-            prayer_schedule.next_prayer_name, prayer_schedule.next_prayer_time
+        let en = is_english(&app_state.language);
+        let next_prayer_summary = format_compact_idle_summary(
+            app_state.prayer_enabled,
+            &prayer_schedule.next_prayer_name,
+            &prayer_schedule.next_prayer_time,
+            en,
         );
         let notif_history = app_state.notifications.clone();
         Self {
@@ -275,6 +320,7 @@ impl RuntimeContext {
             interp_pos_sec: 0.0,
             media_seek_dragging: false,
             last_media_seek_at: None,
+            last_media_toggle_at: None,
             prev_prev_lyric: String::new(),
             prev_lyric: String::new(),
             cur_lyric: String::new(),
@@ -290,6 +336,9 @@ impl RuntimeContext {
             lyric_provider_badge: "AUTO".to_string(),
             lyric_accent_rgb: accent,
             wave_phase: 0.0,
+            cur_seed_rgb: init_seed,
+            play_morph: 0.0,
+            seek_wave_amp: 0.0,
             clock_str: Local::now().format("%H:%M").to_string(),
             prayer_schedule,
             next_prayer_summary,
@@ -325,6 +374,26 @@ impl RuntimeContext {
             hover_x: -1.0,
             hover_y: -1.0,
         }
+    }
+
+    pub fn active_m3_palette(&self) -> M3Palette {
+        M3Palette::from_seed((
+            self.cur_seed_rgb[0].round().clamp(0.0, 255.0) as u8,
+            self.cur_seed_rgb[1].round().clamp(0.0, 255.0) as u8,
+            self.cur_seed_rgb[2].round().clamp(0.0, 255.0) as u8,
+        ))
+    }
+
+    pub fn target_seed_rgb(&self) -> [f32; 3] {
+        if self.app_state.dynamic_color && self.cached_media.has_player {
+            if let Some(ref art) = self.album_art {
+                if let Some((r, g, b)) = art.seed_rgb {
+                    return [r as f32, g as f32, b as f32];
+                }
+            }
+        }
+        let pal = resolve_accent_palette(&self.app_state.accent_color);
+        [pal.light.0 as f32, pal.light.1 as f32, pal.light.2 as f32]
     }
 
     pub fn set_active_tab(&mut self, tab: ActiveTab) {
@@ -368,9 +437,9 @@ impl RuntimeContext {
         match self.active_tab {
             ActiveTab::Media => {
                 if self.cur_lyric.is_empty() {
-                    196.0
+                    220.0
                 } else {
-                    278.0
+                    298.0
                 }
             }
             ActiveTab::Notif => {
@@ -399,7 +468,7 @@ impl RuntimeContext {
                 }
             }
             ActiveTab::Prayer => 248.0,
-            ActiveTab::Settings => 324.0,
+            ActiveTab::Settings => 392.0,
         }
     }
 }
