@@ -5,35 +5,35 @@
   <code>v0.0.2</code> | Pure Rust | Zero GTK4 | Zero Electron | Zero External DLLs
 </p>
 
-**Arwiland** adalah aplikasi *Dynamic Island* dan *Living Notch* lintas platform yang dibangun sepenuhnya menggunakan **Pure Rust**. Aplikasi ini menggunakan renderer grafis native (`tiny-skia` + `fontdue`) dengan integrasi langsung ke sistem operasi melalui **X11 / D-Bus** di Linux dan **Win32 / WinRT (SMTC & CoreAudio)** di Windows 10/11, dirancang untuk konsumsi memori minimal dan animasi responsif hingga 144 Hz.
+**Arwiland** is a cross-platform *Dynamic Island* and *Living Notch* application built entirely in **Pure Rust**. It uses a native graphics renderer (`tiny-skia` + `fontdue`) with direct operating system integration via **X11 / D-Bus** on Linux and **Win32 / WinRT (SMTC & CoreAudio)** on Windows 10/11, engineered for minimal memory footprint and responsive animations up to 144 Hz.
 
 ---
 
 ## Preview
 
-### Media Player & Mode Compact
+### Media Player & Compact Mode
 
 ![Arwiland Desktop Overview](preview/1.png)
 
-*Tampilan Arwiland (Material 3 Glass) pada desktop dengan kontrol media, sampul album, Dynamic Color, dan lirik tersinkronisasi.*
+*Arwiland (Material 3 Glass) on the desktop featuring media controls, album art, Dynamic Color, and synchronized lyrics.*
 
 ![Arwiland Compact Living Notch](preview/2.png)
 
-*Mode Compact Living Notch dengan visualizer audio, jam real-time, dan lirik berjalan langsung pada bilah atas layar.*
+*Compact Living Notch mode with an audio visualizer, real-time clock, and scrolling lyrics directly on the top bar of the screen.*
 
-### Tema Tampilan
+### Appearance Themes
 
 | Material 3 Glass | Material 3 | Classic |
 | :---: | :---: | :---: |
 | ![Material 3 Glass](preview/8.png) | ![Material 3](preview/9.png) | ![Classic](preview/10.png) |
 
-### Notifikasi
+### Notifications
 
 | Notification Center | Live Toast — Prayer Alert | Live Toast — Chat |
 | :---: | :---: | :---: |
 | ![Notification Center](preview/3.png) | ![Prayer Toast](preview/11.png) | ![Chat Toast](preview/12.png) |
 
-### Produktivitas & Utilitas
+### Productivity & Utilities
 
 | Focus Timer & Reminder Alarm | Daily To-Do List |
 | :---: | :---: |
@@ -45,84 +45,84 @@
 
 ---
 
-## Keunggulan Arsitektur
+## Architecture Highlights
 
-- **100% Pure Rust, Tanpa Runtime Berat**: Tidak memerlukan GTK4, GLib, Electron, WebView, maupun DLL eksternal di Windows.
-- **Efisiensi Memori & CPU**: Optimalisasi alokasi memori (`MALLOC_ARENA_MAX=2` di Linux serta *working set trimming* di Windows) dan siklus render adaptif yang hanya menggambar ulang saat terjadi animasi atau perubahan status.
-- **Integrasi Native Sistem Operasi**:
-  - **Linux**: X11 ARGB Overlay (`x11rb` dengan dukungan `XShape` dan `RandR`), kontrol media **MPRIS**, dan penangkapan **Desktop Notifications** melalui D-Bus (`zbus`).
-  - **Windows 10 / 11**: Win32 Transparent Overlay (`UpdateLayeredWindow`, *Per-Monitor DPI Aware v2*), kontrol media **SMTC**, kontrol audio **CoreAudio**, serta notifikasi melalui **WinRT** dan pemantau `wpndatabase` (WAL/SHM).
+- **100% Pure Rust, Zero Heavy Runtimes**: No GTK4, GLib, Electron, WebView, or external DLLs required on Windows.
+- **Memory & CPU Efficiency**: Memory allocation optimizations (`MALLOC_ARENA_MAX=2` on Linux and *working set trimming* on Windows) paired with an adaptive render loop that only redraws during animations or state changes.
+- **Native OS Integration**:
+  - **Linux**: X11 ARGB Overlay (`x11rb` with `XShape` and `RandR` support), **MPRIS** media controls, and **Desktop Notifications** capture via D-Bus (`zbus`).
+  - **Windows 10 / 11**: Win32 Transparent Overlay (`UpdateLayeredWindow`, *Per-Monitor DPI Aware v2*), **SMTC** media controls, **CoreAudio** volume control, plus notifications via **WinRT** and a `wpndatabase` (WAL/SHM) monitor.
 
 ---
 
-## Fitur Utama
+## Key Features
 
 ### 1. Dynamic Island & Living Notch
-- **Tiga Gaya Bentuk**: `Notch` (*Living Notch*), `Pill` (*Floating Pill*), dan `Dock`.
-- **Penempatan Fleksibel**: Dapat dipasang di bagian atas (`Top`) atau bawah (`Bottom`) layar dengan pengaturan *Y-Offset* (`0–64 px`) dan lebar mode ringkas (`250–420 px`).
-- **Animasi Fisika Pegas**: Pilihan preset animasi `Smooth`, `Bounce`, dan `Snappy` dengan dukungan *Hover Expand* atau klik manual.
+- **Three Shape Styles**: `Notch` (*Living Notch*), `Pill` (*Floating Pill*), and `Dock`.
+- **Flexible Placement**: Dockable at the `Top` or `Bottom` of the screen with configurable *Y-Offset* (`0–64 px`) and compact width (`250–420 px`).
+- **Spring Physics Animations**: Choose from `Smooth`, `Bounce`, and `Snappy` animation presets with *Hover Expand* or manual click support.
 
-### 2. Tema, Dynamic Color & Bahasa
-- **Tiga Tema Bawaan**: `Classic` (gelap AMOLED), `Material 3` (permukaan tonal ekspresif), dan `Material 3 Glass` (transparan ringan).
-- **Dynamic Color & Warna Aksen**: Ekstraksi palet warna otomatis dari sampul album yang sedang diputar (*Material You*), dilengkapi 9 pilihan warna aksen preset.
-- **Dukungan Multibahasa**: Antarmuka lengkap dalam bahasa **English** dan **Indonesia** yang dapat diganti langsung dari menu Pengaturan.
+### 2. Themes, Dynamic Color & Localization
+- **Three Built-in Themes**: `Classic` (AMOLED dark), `Material 3` (expressive tonal surfaces), and `Material 3 Glass` (lightweight translucent glass).
+- **Dynamic Color & Accent Colors**: Automatic color palette extraction from the currently playing album art (*Material You*), complemented by 9 preset accent colors.
+- **Multilingual Support**: Full interface in **English** and **Indonesian**, switchable directly from the Settings menu.
 
-### 3. Media Player, Sampul Album & Lirik Tersinkronisasi
-- **Kontrol Pemutar Sistem**: Mendukung Spotify, Chrome, Firefox, VLC, dan pemutar lain yang mendukung MPRIS (Linux) atau SMTC (Windows).
-- **Navigasi & Audio Interaktif**: Dilengkapi sampul album (*album art* dengan fallback otomatis), *seek bar* yang dapat digeser, *visualizer* spektrum audio, kontrol `Prev` / `Play-Pause` / `Next`, serta **Interactive Volume HUD**.
-- **12 Penyedia Lirik Tersinkronisasi**: `Auto`, `Apple Music`, `YouLy Plus`, `SimpMusic`, `KuGou` (Pure-Rust KRC), `NetEase`, `QQMusic`, `Deezer`, `LRCLIB`, `YT Captions`, `YT Subtitle`, dan `YT Music`, lengkap dengan dukungan aksara CJK (Jepang, Mandarin, Korea), 3 gaya lirik (`Word Bounce`, `Sweep`, `Cinema Glow`), serta pengaturan *offset* sinkronisasi (ms).
+### 3. Media Player, Album Art & Synchronized Lyrics
+- **System Media Controls**: Supports Spotify, Chrome, Firefox, VLC, and any player supporting MPRIS (Linux) or SMTC (Windows).
+- **Interactive Navigation & Audio**: Features album art (with automatic fallback), draggable seek bar, audio spectrum visualizer, `Prev` / `Play-Pause` / `Next` controls, and an **Interactive Volume HUD**.
+- **12 Synchronized Lyrics Providers**: `Auto`, `Apple Music`, `YouLy Plus`, `SimpMusic`, `KuGou` (Pure-Rust KRC), `NetEase`, `QQMusic`, `Deezer`, `LRCLIB`, `YT Captions`, `YT Subtitle`, and `YT Music`, complete with CJK script support (Japanese, Chinese, Korean), 3 lyrics styles (`Word Bounce`, `Sweep`, `Cinema Glow`), and sync *offset* adjustment (ms).
 
 ### 4. Live Notification Toast & Notification Center
-- Menampilkan notifikasi masuk langsung di dalam notch lengkap dengan indikator kategori, penanda prioritas penting (`URGENT` / `PENTING`), dan teks berjalan untuk pesan panjang.
-- Tab **Notif** menyimpan riwayat notifikasi beserta tombol **Test Notch**, **Read All**, **Clear**, dan penghapusan per item.
+- Displays incoming notifications directly inside the notch with category indicators, priority badges (`URGENT` / `PENTING`), and marquee scrolling for long messages.
+- The **Notif** tab stores notification history along with **Test Notch**, **Read All**, **Clear**, and per-item deletion actions.
 
 ### 5. Focus Timer & Reminder Alarm
-- **Pomodoro Timer**: Durasi Fokus (`1–180 menit`) dan Istirahat (`1–60 menit`) yang dapat disesuaikan cepat (`-5`, `-1`, `+1`, `+5`), dilengkapi penghitung sesi selesai dan notifikasi otomatis.
-- **Reminder Alarm**: Pengaturan jam dan menit alarm langsung dari tab **Focus**, lengkap dengan status aktif/berbunyi, tombol **Snooze 5m**, dan peringatan suara.
+- **Pomodoro Timer**: Customizable Focus (`1–180 min`) and Break (`1–60 min`) durations with quick-adjust buttons (`-5`, `-1`, `+1`, `+5`), completed session counter, and automatic alerts.
+- **Reminder Alarm**: Configure alarm hours and minutes directly from the **Focus** tab, complete with active/ringing status, a **Snooze 5m** button, and audio alerts.
 
 ### 6. Daily To-Do List & File Shelf
-- **To-Do List**: Pencatatan, penandaan selesai, dan penghapusan daftar tugas harian secara cepat langsung dari dalam island.
-- **File Shelf**: Penyimpanan pintasan file sementara melalui dialog file native OS untuk pembukaan instan dengan aplikasi default sistem.
+- **To-Do List**: Quickly add, check off, and remove daily tasks directly from the island.
+- **File Shelf**: Store temporary file shortcuts via the native OS file picker for instant opening with the system's default application.
 
-### 7. Prayer Times (Opsional)
-- Perhitungan astronomis jadwal waktu sholat standar Kemenag RI (*Imsak, Fajr/Subuh, Dhuhr/Dzuhur, Asr/Ashar, Maghrib, Isha/Isya*) lengkap dengan pencarian kota/kecamatan, *countdown*, dan notifikasi waktu tiba.
-- Dapat diaktifkan atau dinonaktifkan melalui Pengaturan; saat dinonaktifkan, tampilan ringkas saat *idle* otomatis menampilkan tanggal singkat.
+### 7. Prayer Times (Optional)
+- Astronomical calculation of daily prayer schedules following the Kemenag RI standard (*Imsak, Fajr, Dhuhr, Asr, Maghrib, Isha*) with city/district search, countdown timer, and arrival alerts.
+- Can be enabled or disabled in Settings; when disabled, the compact idle view automatically displays a short date instead.
 
 ---
 
-## Download & Instalasi
+## Download & Installation
 
-Unduh paket siap pakai tanpa perlu menginstal Rust dari halaman **[Releases](https://github.com/derisamedia/Arwiland/releases/latest)**:
+Download ready-to-use packages without needing to install Rust from the **[Releases](https://github.com/derisamedia/Arwiland/releases/latest)** page:
 
-| Sistem Operasi | File Unduhan | Cara Instalasi |
+| Operating System | Download File | Installation Instructions |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (Installer)** | [`Arwiland-Windows-x64-Setup.exe`](https://github.com/derisamedia/Arwiland/releases/latest) | Jalankan installer lalu ikuti panduan instalasi. Shortcut Start Menu dan Desktop dibuat secara otomatis. |
-| **Windows 10 / 11 (Portable)** | [`Arwiland-Windows-x64-Portable.zip`](https://github.com/derisamedia/Arwiland/releases/latest) / [`Arwiland-Windows-x64.exe`](https://github.com/derisamedia/Arwiland/releases/latest) | Ekstrak dan jalankan `arwiland.exe` secara langsung tanpa instalasi dan tanpa DLL tambahan. |
-| **Linux (Debian / Ubuntu / Mint)** | [`Arwiland-Linux-amd64.deb`](https://github.com/derisamedia/Arwiland/releases/latest) | Instal melalui terminal:<br>`sudo apt install ./Arwiland-Linux-amd64.deb` |
-| **Linux (Fedora / RHEL / openSUSE)** | [`Arwiland-Linux-x86_64.rpm`](https://github.com/derisamedia/Arwiland/releases/latest) | Instal melalui terminal:<br>`sudo dnf install ./Arwiland-Linux-x86_64.rpm` |
-| **Linux (Portable)** | [`Arwiland-Linux-x86_64-Portable.tar.gz`](https://github.com/derisamedia/Arwiland/releases/latest) | Ekstrak arsip lalu jalankan `./run.sh`, atau `./install.sh` untuk memasang ke menu aplikasi dan autostart. |
+| **Windows 10 / 11 (Installer)** | [`Arwiland-Windows-x64-Setup.exe`](https://github.com/derisamedia/Arwiland/releases/latest) | Run the installer and follow the setup wizard. Start Menu and Desktop shortcuts are created automatically. |
+| **Windows 10 / 11 (Portable)** | [`Arwiland-Windows-x64-Portable.zip`](https://github.com/derisamedia/Arwiland/releases/latest) / [`Arwiland-Windows-x64.exe`](https://github.com/derisamedia/Arwiland/releases/latest) | Extract and run `arwiland.exe` directly with no installation and no extra DLLs required. |
+| **Linux (Debian / Ubuntu / Mint)** | [`Arwiland-Linux-amd64.deb`](https://github.com/derisamedia/Arwiland/releases/latest) | Install via terminal:<br>`sudo apt install ./Arwiland-Linux-amd64.deb` |
+| **Linux (Fedora / RHEL / openSUSE)** | [`Arwiland-Linux-x86_64.rpm`](https://github.com/derisamedia/Arwiland/releases/latest) | Install via terminal:<br>`sudo dnf install ./Arwiland-Linux-x86_64.rpm` |
+| **Linux (Portable)** | [`Arwiland-Linux-x86_64-Portable.tar.gz`](https://github.com/derisamedia/Arwiland/releases/latest) | Extract the archive and run `./run.sh`, or `./install.sh` to install to the application menu and autostart. |
 
 ---
 
-## Build dari Source Code
+## Building from Source
 
-### Prasyarat
-- Toolchain **Rust** (`rustup` / `cargo`) versi stabil.
-- Tidak diperlukan library GUI eksternal (seperti GTK4 atau Qt).
+### Prerequisites
+- Stable **Rust** toolchain (`rustup` / `cargo`).
+- No external GUI libraries required (such as GTK4 or Qt).
 
 ### Linux
 ```bash
 git clone https://github.com/derisamedia/Arwiland.git
 cd Arwiland
 
-# Build release dan pasang ke menu aplikasi serta autostart (~/.local)
+# Build release and install to the application menu and autostart (~/.local)
 chmod +x install.sh run.sh uninstall.sh
 ./install.sh
 
-# Menjalankan langsung di background (tambahkan --fg untuk mode foreground)
+# Run directly in the background (add --fg for foreground mode)
 ./run.sh
 
-# Menghapus instalasi dari ~/.local
+# Uninstall from ~/.local
 ./uninstall.sh
 ```
 
@@ -137,20 +137,20 @@ cargo build --release
 
 ---
 
-## Kontrol & Pintasan
+## Controls & Shortcuts
 
-| Interaksi | Fungsi |
+| Interaction | Action |
 | :--- | :--- |
-| **Hover / Klik Notch** | Membuka (*expand*) panel Dynamic Island. |
-| **Klik Bilah Atas saat Terbuka** | Menutup (*collapse*) kembali ke mode ringkas. |
-| **Klik Kanan di Notch** | *Play / Pause* media yang sedang aktif. |
-| **Scroll Mouse** | Menggulir daftar pada tab **Notif**, **Todo**, dan **Shelf**. |
-| **Drag Seek Bar / Volume Slider** | Mengatur posisi durasi lagu atau tingkat volume sistem; klik ikon speaker untuk *Mute / Unmute*. |
-| **Tombol `Esc`** | Keluar dari kolom input teks atau menutup panel yang sedang terbuka. |
-| **Tombol Header (Autostart, Settings, Pin, Quit)** | Mengatur jalankan otomatis saat login, membuka pengaturan, mengunci panel agar tetap terbuka, atau keluar dari aplikasi. |
+| **Hover / Click Notch** | Expand the Dynamic Island panel. |
+| **Click Top Bar while Expanded** | Collapse back to compact mode. |
+| **Right-Click on Notch** | Play / Pause the currently active media. |
+| **Mouse Scroll** | Scroll through lists in the **Notif**, **Todo**, and **Shelf** tabs. |
+| **Drag Seek Bar / Volume Slider** | Adjust track playback position or system volume; click the speaker icon to Mute / Unmute. |
+| **`Esc` Key** | Exit a text input field or collapse the expanded panel. |
+| **Header Buttons (Autostart, Settings, Pin, Quit)** | Toggle launch on login, open settings, pin the panel open, or quit the application. |
 
 ---
 
-## Lisensi & Penulis
+## License & Author
 
-Dikembangkan oleh **Siti Arwiyah, S.Kom** dan dirilis di bawah lisensi **MIT**.
+Developed by **Siti Arwiyah, S.Kom** and released under the **MIT** license.
