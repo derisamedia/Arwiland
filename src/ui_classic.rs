@@ -6,15 +6,15 @@ use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
 use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
 use crate::state::{
-    display_lyric_badge, display_media_title, display_notif_app_name, display_todo_text,
+    display_media_title, display_notif_app_name, display_todo_text,
     is_english, prayer_display_name, resolve_accent_palette, UiTheme, ACCENT_PRESETS,
 };
 use crate::ui_renderer::{
-    alpha_scale, bottom_compact_strip_path, bottom_notch_path, draw_header_action_icon, draw_line,
-    draw_music_note_icon, draw_next_icon, draw_notif_category_icon, draw_pause_icon,
-    draw_play_icon, draw_prev_icon, draw_tab_icon, ease_in_out, fill_circle, fill_round_rect,
-    format_sec_short, notch_path, paint_rgba, stroke_circle, FontEngine,
-    HitRect, UiAction, UiHitMap,
+    alpha_scale, bottom_compact_strip_path, bottom_notch_path, clear_pixmap_prev_rows,
+    draw_header_action_icon, draw_line, draw_music_note_icon, draw_next_icon,
+    draw_notif_category_icon, draw_pause_icon, draw_play_icon, draw_prev_icon, draw_tab_icon,
+    ease_in_out, fill_circle, fill_round_rect, format_sec_short, notch_path, paint_rgba,
+    paint_rgba_src, record_dirty_bounds, stroke_circle, FontEngine, HitRect, UiAction, UiHitMap,
 };
 
 pub(crate) fn render_island_classic(
@@ -24,7 +24,7 @@ pub(crate) fn render_island_classic(
     hitmap: &mut UiHitMap,
 ) -> u16 {
     hitmap.clear();
-    pixmap.data_mut().fill(0);
+    clear_pixmap_prev_rows(pixmap, hitmap);
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
@@ -61,7 +61,7 @@ pub(crate) fn render_island_classic(
             notch_path(x0, w, h - 1.0, ear_r, shape_r)
         };
         if let Some(path) = maybe_path {
-            let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
+            let paint = paint_rgba_src(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
             pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
     } else {
@@ -80,12 +80,14 @@ pub(crate) fn render_island_classic(
 
     if has_vol_osd {
         draw_volume_osd(pixmap, fonts, ctx, hitmap, inner_left, inner_right, y0, h);
+        record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
         return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
     }
 
     if has_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
             draw_live_notification_toast(pixmap, fonts, ctx, notif, inner_left, inner_right, y0, h);
+            record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
             return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
         }
     }
@@ -141,7 +143,7 @@ pub(crate) fn render_island_classic(
                 if let Some(strip) =
                     bottom_compact_strip_path(style, x0, bar_top_u as f32, ch, w, ear_r, shape_r)
                 {
-                    let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
+                    let paint = paint_rgba_src(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
                     pixmap.fill_path(&strip, &paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
@@ -158,6 +160,7 @@ pub(crate) fn render_island_classic(
         draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y);
     }
 
+    record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
     (h.ceil() as u16 + 4).min(pixmap.height() as u16)
 }
 
@@ -1146,20 +1149,6 @@ fn draw_page_media(
     let en = is_english(&ctx.app_state.language);
     let tx = px + art_sz + 14.0;
     let tw = (ctrl_x - tx - 12.0).max(60.0);
-    let state_word = if ctx.cached_media.playing {
-        if en { "PLAYING" } else { "DIPUTAR" }
-    } else if ctx.cached_media.has_player {
-        if en { "PAUSED" } else { "DIJEDA" }
-    } else if en {
-        "READY"
-    } else {
-        "SIAP"
-    };
-    let player_disp = if !ctx.cached_media.has_player {
-        if en { "NO PLAYER".to_string() } else { "TIDAK ADA PEMUTAR".to_string() }
-    } else {
-        ctx.cached_media.player_name.to_uppercase()
-    };
     let title_disp = if !ctx.cached_media.has_player {
         if en { "No media playing" } else { "Tidak ada media diputar" }
     } else {
@@ -1174,11 +1163,8 @@ fn draw_page_media(
     } else {
         ctx.cached_media.artist.as_str()
     };
-    let badge_disp = display_lyric_badge(&ctx.lyric_provider_badge, en);
-    let src_tag = format!("{} • {} • {}", player_disp, state_word, badge_disp);
-    fonts.draw_text_centered_y(pixmap, tx, py + 9.0, &src_tag, 10.4, true, alpha_scale((pal.light.0, pal.light.1, pal.light.2, 250), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 29.0, title_disp, 15.2, true, alpha_scale((244, 244, 245, 255), op), Some(tw));
-    fonts.draw_text_centered_y(pixmap, tx, py + 47.0, artist_disp, 12.2, false, alpha_scale((161, 161, 170, 240), op), Some(tw));
+    fonts.draw_text_centered_y(pixmap, tx, py + 19.5, title_disp, 15.2, true, alpha_scale((244, 244, 245, 255), op), Some(tw));
+    fonts.draw_text_centered_y(pixmap, tx, py + 39.5, artist_disp, 12.2, false, alpha_scale((161, 161, 170, 240), op), Some(tw));
 
     // Seek Bar
     let seek_top = py + art_sz + 14.0;

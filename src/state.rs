@@ -133,6 +133,7 @@ pub fn display_media_title(title: &str, en: bool) -> &str {
     }
 }
 
+#[allow(dead_code)]
 pub fn display_lyric_badge(badge: &str, en: bool) -> &str {
     if en && badge.eq_ignore_ascii_case("MEMUAT") {
         "LOADING"

@@ -3,7 +3,8 @@ use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    BlendMode, Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke,
+    Transform,
 };
 
 use crate::album_art::AlbumArt;
@@ -11,7 +12,7 @@ use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
 use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
 use crate::state::{
-    display_lyric_badge, display_media_title, display_notif_app_name, display_todo_text,
+    display_media_title, display_notif_app_name, display_todo_text,
     is_english, prayer_display_name, resolve_accent_palette, M3Palette, UiTheme, ACCENT_PRESETS,
 };
 
@@ -96,6 +97,10 @@ pub struct UiHitMap {
     pub seek_bar: HitRect,
     pub vol_bar: HitRect,
     pub items: Vec<(HitRect, UiAction)>,
+    /// Tight pixel bounds `(x0, y0, x1, y1)` of the previously rendered frame on this pixmap.
+    pub prev_dirty: (u16, u16, u16, u16),
+    /// Tight pixel bounds `(x0, y0, x1, y1)` of the just-rendered frame.
+    pub cur_dirty: (u16, u16, u16, u16),
 }
 
 impl UiHitMap {
@@ -118,6 +123,41 @@ impl UiHitMap {
         }
         None
     }
+}
+
+/// Clears only rows touched by the previous frame (or the full pixmap on first render).
+pub(crate) fn clear_pixmap_prev_rows(pixmap: &mut Pixmap, hitmap: &UiHitMap) {
+    let (_, py0, _, py1) = hitmap.prev_dirty;
+    if py1 <= py0 {
+        pixmap.data_mut().fill(0);
+        return;
+    }
+    let row_bytes = pixmap.width() as usize * 4;
+    let ph = pixmap.height() as usize;
+    let y0 = (py0 as usize).min(ph);
+    let y1 = (py1 as usize).min(ph);
+    if y1 > y0 {
+        pixmap.data_mut()[y0 * row_bytes..y1 * row_bytes].fill(0);
+    }
+}
+
+#[inline]
+pub(crate) fn record_dirty_bounds(
+    pixmap: &Pixmap,
+    hitmap: &mut UiHitMap,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let dx0 = (x0.floor() as i32 - 4).clamp(0, pw) as u16;
+    let dy0 = (y0.floor() as i32 - 4).clamp(0, ph) as u16;
+    let dx1 = ((x0 + w).ceil() as i32 + 4).clamp(0, pw) as u16;
+    let dy1 = ((y0 + h).ceil() as i32 + 4).clamp(0, ph) as u16;
+    hitmap.cur_dirty = (dx0, dy0, dx1, dy1);
+    hitmap.prev_dirty = (dx0, dy0, dx1, dy1);
 }
 
 struct CachedGlyph {
@@ -1063,6 +1103,15 @@ pub(crate) fn paint_rgba(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
     p
 }
 
+#[inline]
+pub(crate) fn paint_rgba_src(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(Color::from_rgba8(r, g, b, a));
+    p.blend_mode = BlendMode::Source;
+    p.anti_alias = true;
+    p
+}
+
 pub(crate) fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     if w <= 0.5 || h <= 0.5 {
         return None;
@@ -1243,7 +1292,40 @@ fn blend_rgb(base: (u8, u8, u8), over: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     )
 }
 
-/// Surface translucency & frosted glass specular tokens for Material 3 vs Material 3 Glass.
+/// Exact Porter-Duff `SourceOver` compositing of two flat RGBA colors.
+/// Used to pre-composite flat translucent Material 3 Glass surfaces so `tiny_skia` can
+/// take its write-only `BlendMode::Source` fast path with mathematically identical output
+/// (including anti-aliased corner edges).
+#[inline]
+fn composite_over(src: (u8, u8, u8, u8), dst: (u8, u8, u8, u8)) -> (u8, u8, u8, u8) {
+    let sa = src.3 as f32 / 255.0;
+    let da = dst.3 as f32 / 255.0;
+    let inv = 1.0 - sa;
+    let out_a = sa + da * inv;
+    if out_a <= 1e-6 {
+        return (0, 0, 0, 0);
+    }
+    let out_r = (src.0 as f32 * sa + dst.0 as f32 * da * inv) / out_a;
+    let out_g = (src.1 as f32 * sa + dst.1 as f32 * da * inv) / out_a;
+    let out_b = (src.2 as f32 * sa + dst.2 as f32 * da * inv) / out_a;
+    (
+        (out_r + 0.5).clamp(0.0, 255.0) as u8,
+        (out_g + 0.5).clamp(0.0, 255.0) as u8,
+        (out_b + 0.5).clamp(0.0, 255.0) as u8,
+        (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    )
+}
+
+#[inline]
+fn shell_bg_rgba(style: &str, m3: &M3Palette, shell_alpha: u8) -> (u8, u8, u8, u8) {
+    match style {
+        "notch" => rgba_u8(m3.shell, shell_alpha),
+        "dock" => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.25), shell_alpha),
+        _ => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.18), shell_alpha),
+    }
+}
+
+/// Surface translucency & pre-composited fast-path parent colors for Material 3 vs Material 3 Glass.
 #[derive(Clone, Copy)]
 struct M3GlassTokens {
     glass: bool,
@@ -1253,19 +1335,33 @@ struct M3GlassTokens {
     surface_highest_a: u8,
     container_a: u8,
     filled_a: u8,
+    /// Known flat shell RGBA underneath level-1 cards (when not sliding in Glass mode).
+    shell_bg: Option<(u8, u8, u8, u8)>,
+    /// Known flat level-1 card RGBA underneath level-2 rows (when not sliding in Glass mode).
+    card_bg: Option<(u8, u8, u8, u8)>,
 }
 
 impl M3GlassTokens {
-    fn from_ctx(ctx: &RuntimeContext) -> Self {
+    fn from_ctx_m3(ctx: &RuntimeContext, m3: &M3Palette) -> Self {
         if ctx.app_state.resolved_theme() == UiTheme::Material3Glass {
+            let surface_low_a = 112u8;
+            let shell_bg = if ctx.page_slide_x.abs() <= 0.1 {
+                Some(shell_bg_rgba(ctx.app_state.island_style.as_str(), m3, M3_GLASS_SHELL_ALPHA))
+            } else {
+                None
+            };
+            let card_bg =
+                shell_bg.map(|s| composite_over(rgba_u8(m3.surface_low, surface_low_a), s));
             Self {
                 glass: true,
-                surface_low_a: 112,
+                surface_low_a,
                 surface_a: 126,
                 surface_high_a: 154,
                 surface_highest_a: 178,
                 container_a: 212,
                 filled_a: 238,
+                shell_bg,
+                card_bg,
             }
         } else {
             Self {
@@ -1276,12 +1372,16 @@ impl M3GlassTokens {
                 surface_highest_a: 255,
                 container_a: 255,
                 filled_a: 255,
+                shell_bg: None,
+                card_bg: None,
             }
         }
     }
 }
 
 /// Fills a borderless Material 3 rounded container card (opaque in Material 3, translucent in Glass).
+/// When `parent_bg` is `Some` and `op >= 0.995`, pre-composites onto the known flat parent surface
+/// and uses `BlendMode::Source` (write-only fast path, mathematically identical including AA edges).
 #[allow(clippy::too_many_arguments)]
 fn fill_m3_surface_rect(
     pixmap: &mut Pixmap,
@@ -1293,15 +1393,23 @@ fn fill_m3_surface_rect(
     rgb: (u8, u8, u8),
     alpha: u8,
     op: f32,
-    _glass: bool,
-    _rim_alpha: u8,
+    parent_bg: Option<(u8, u8, u8, u8)>,
 ) {
     let col = alpha_scale(rgba_u8(rgb, alpha), op);
     if col.3 == 0 {
         return;
     }
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        let paint = if op >= 0.995 {
+            if let Some(dst) = parent_bg {
+                let c = composite_over(col, dst);
+                paint_rgba_src(c.0, c.1, c.2, c.3)
+            } else {
+                paint_rgba(col.0, col.1, col.2, col.3)
+            }
+        } else {
+            paint_rgba(col.0, col.1, col.2, col.3)
+        };
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 }
@@ -1318,15 +1426,23 @@ fn fill_m3_surface_corners(
     rgb: (u8, u8, u8),
     alpha: u8,
     op: f32,
-    _glass: bool,
-    _rim_alpha: u8,
+    parent_bg: Option<(u8, u8, u8, u8)>,
 ) {
     let col = alpha_scale(rgba_u8(rgb, alpha), op);
     if col.3 == 0 {
         return;
     }
     if let Some(path) = rounded_rect_corners_path(x, y, w, h, corners.0, corners.1, corners.2, corners.3) {
-        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        let paint = if op >= 0.995 {
+            if let Some(dst) = parent_bg {
+                let c = composite_over(col, dst);
+                paint_rgba_src(c.0, c.1, c.2, c.3)
+            } else {
+                paint_rgba(col.0, col.1, col.2, col.3)
+            }
+        } else {
+            paint_rgba(col.0, col.1, col.2, col.3)
+        };
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 }
@@ -1563,7 +1679,7 @@ fn draw_m3_wavy_seekbar(
             let mut pb = PathBuilder::new();
             let wavelength = 21.0f32;
             let k = (2.0 * PI) / wavelength;
-            let step = 2.5f32;
+            let step = 3.5f32;
             let steps = ((active_len / step).ceil() as usize).max(2);
             for i in 0..=steps {
                 let t = (i as f32 / steps as f32).min(1.0);
@@ -1585,7 +1701,7 @@ fn draw_m3_wavy_seekbar(
                 let stroke = Stroke {
                     width: track_h,
                     line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
+                    line_join: LineJoin::Bevel,
                     ..Stroke::default()
                 };
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -1860,7 +1976,7 @@ pub fn render_island(
     }
 
     hitmap.clear();
-    pixmap.data_mut().fill(0);
+    clear_pixmap_prev_rows(pixmap, hitmap);
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
@@ -1874,7 +1990,7 @@ pub fn render_island(
 
     let style = ctx.app_state.island_style.as_str();
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
     let exp_h = ctx.expanded_target_h.max(160.0) as f32;
     let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
     let ear_r = 14.0;
@@ -1886,11 +2002,7 @@ pub fn render_island(
         19.0 + raw_prog * 9.0
     };
     let shell_alpha = if gt.glass { M3_GLASS_SHELL_ALPHA } else { 255 };
-    let bg_rgba = match style {
-        "notch" => rgba_u8(m3.shell, shell_alpha),
-        "dock" => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.25), shell_alpha),
-        _ => rgba_u8(blend_rgb(m3.shell, m3.surface_low, 0.18), shell_alpha),
-    };
+    let bg_rgba = shell_bg_rgba(style, &m3, shell_alpha);
 
     // 1. Material 3 Harmonized Silhouette (`notch` / `dock` / `pill`) — Opaque or Lightweight Transparent
     let shell_path = if style == "notch" {
@@ -1903,7 +2015,7 @@ pub fn render_island(
         rounded_rect_path(x0, y0 + 1.0, w, h - 2.0, shape_r)
     };
     if let Some(ref path) = shell_path {
-        let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
+        let paint = paint_rgba_src(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
         pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
@@ -1919,12 +2031,14 @@ pub fn render_island(
 
     if has_vol_osd {
         draw_volume_osd(pixmap, fonts, ctx, hitmap, inner_left, inner_right, y0, h);
+        record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
         return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
     }
 
     if has_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
             draw_live_notification_toast(pixmap, fonts, ctx, notif, inner_left, inner_right, y0, h);
+            record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
             return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
         }
     }
@@ -1981,7 +2095,7 @@ pub fn render_island(
                 if let Some(strip) =
                     bottom_compact_strip_path(style, x0, bar_top_u as f32, ch, w, ear_r, shape_r)
                 {
-                    let paint = paint_rgba(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
+                    let paint = paint_rgba_src(bg_rgba.0, bg_rgba.1, bg_rgba.2, bg_rgba.3);
                     pixmap.fill_path(&strip, &paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
@@ -1998,6 +2112,7 @@ pub fn render_island(
         draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y);
     }
 
+    record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
     (h.ceil() as u16 + 4).min(pixmap.height() as u16)
 }
 
@@ -2658,7 +2773,7 @@ fn draw_expanded_body(
 ) {
     let hdr_h = 30.0;
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
     let en = is_english(&ctx.app_state.language);
     let tab_defs = [
         (ActiveTab::Media, "Media"),
@@ -2698,8 +2813,7 @@ fn draw_expanded_body(
         m3.surface_high,
         gt.surface_high_a,
         op,
-        gt.glass,
-        30,
+        gt.shell_bg,
     );
 
     let mut tx = x + 3.0;
@@ -2731,8 +2845,7 @@ fn draw_expanded_body(
                 bg,
                 gt.container_a,
                 op,
-                gt.glass,
-                34,
+                None,
             );
         } else if hovered {
             fill_round_rect(
@@ -2819,7 +2932,7 @@ fn draw_expanded_body(
         };
         // Expressive M3: toggled icon button morphs to a rounded squircle, inactive is circular
         let btn_r = if is_on { 9.5 } else { btn_sz * 0.5 };
-        fill_m3_surface_rect(pixmap, r.x, r.y, btn_sz, btn_sz, btn_r, bg_rgb, bg_a, op, gt.glass, 26);
+        fill_m3_surface_rect(pixmap, r.x, r.y, btn_sz, btn_sz, btn_r, bg_rgb, bg_a, op, gt.shell_bg);
         draw_header_action_icon(
             pixmap,
             icon_k,
@@ -2849,25 +2962,34 @@ fn draw_expanded_body(
     let y_start = (page_y.floor().max(0.0) as usize).min(ph_usize);
     let y_end = ((page_y + page_h).ceil().max(0.0) as usize).min(ph_usize);
 
+    thread_local! {
+        static GLASS_WALL_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
     let saved_glass_walls = if sliding && gt.glass && y_end > y_start {
         let l_cols = notch_left.min(pw_usize).saturating_sub(clear_l);
         let r_cols = clear_r.saturating_sub(notch_right.min(clear_r));
         let rows = y_end - y_start;
-        let mut buf_l = vec![0u8; rows * l_cols * 4];
-        let mut buf_r = vec![0u8; rows * r_cols * 4];
-        let src = pixmap.data();
-        for (ri, row) in (y_start..y_end).enumerate() {
-            let row_off = row * pw_usize * 4;
-            if l_cols > 0 {
-                let s = row_off + clear_l * 4;
-                buf_l[ri * l_cols * 4..(ri + 1) * l_cols * 4].copy_from_slice(&src[s..s + l_cols * 4]);
+        GLASS_WALL_SCRATCH.with(|cell| {
+            let mut bufs = cell.borrow_mut();
+            bufs.0.resize(rows * l_cols * 4, 0);
+            bufs.1.resize(rows * r_cols * 4, 0);
+            let src = pixmap.data();
+            for (ri, row) in (y_start..y_end).enumerate() {
+                let row_off = row * pw_usize * 4;
+                if l_cols > 0 {
+                    let s = row_off + clear_l * 4;
+                    bufs.0[ri * l_cols * 4..(ri + 1) * l_cols * 4]
+                        .copy_from_slice(&src[s..s + l_cols * 4]);
+                }
+                if r_cols > 0 {
+                    let s = row_off + notch_right * 4;
+                    bufs.1[ri * r_cols * 4..(ri + 1) * r_cols * 4]
+                        .copy_from_slice(&src[s..s + r_cols * 4]);
+                }
             }
-            if r_cols > 0 {
-                let s = row_off + notch_right * 4;
-                buf_r[ri * r_cols * 4..(ri + 1) * r_cols * 4].copy_from_slice(&src[s..s + r_cols * 4]);
-            }
-        }
-        Some((l_cols, r_cols, buf_l, buf_r))
+        });
+        Some((l_cols, r_cols))
     } else {
         None
     };
@@ -2886,26 +3008,29 @@ fn draw_expanded_body(
     // Cleanly mask horizontal overflow during page bounce-slide so content glides inside the notch walls
     if sliding {
         let data = pixmap.data_mut();
-        if let Some((l_cols, r_cols, buf_l, buf_r)) = saved_glass_walls {
-            for (ri, row) in (y_start..y_end).enumerate() {
-                let row_off = row * pw_usize * 4;
-                if clear_l > 0 {
-                    data[row_off..row_off + clear_l * 4].fill(0);
+        if let Some((l_cols, r_cols)) = saved_glass_walls {
+            GLASS_WALL_SCRATCH.with(|cell| {
+                let bufs = cell.borrow();
+                for (ri, row) in (y_start..y_end).enumerate() {
+                    let row_off = row * pw_usize * 4;
+                    if clear_l > 0 {
+                        data[row_off..row_off + clear_l * 4].fill(0);
+                    }
+                    if clear_r < pw_usize {
+                        data[row_off + clear_r * 4..row_off + pw_usize * 4].fill(0);
+                    }
+                    if l_cols > 0 {
+                        let s = row_off + clear_l * 4;
+                        data[s..s + l_cols * 4]
+                            .copy_from_slice(&bufs.0[ri * l_cols * 4..(ri + 1) * l_cols * 4]);
+                    }
+                    if r_cols > 0 {
+                        let s = row_off + notch_right * 4;
+                        data[s..s + r_cols * 4]
+                            .copy_from_slice(&bufs.1[ri * r_cols * 4..(ri + 1) * r_cols * 4]);
+                    }
                 }
-                if clear_r < pw_usize {
-                    data[row_off + clear_r * 4..row_off + pw_usize * 4].fill(0);
-                }
-                if l_cols > 0 {
-                    let s = row_off + clear_l * 4;
-                    data[s..s + l_cols * 4]
-                        .copy_from_slice(&buf_l[ri * l_cols * 4..(ri + 1) * l_cols * 4]);
-                }
-                if r_cols > 0 {
-                    let s = row_off + notch_right * 4;
-                    data[s..s + r_cols * 4]
-                        .copy_from_slice(&buf_r[ri * r_cols * 4..(ri + 1) * r_cols * 4]);
-                }
-            }
+            });
         } else {
             let bg_rgb = match style {
                 "notch" => m3.shell,
@@ -2966,19 +3091,19 @@ fn draw_m3_btn_corners(
     op: f32,
     action: UiAction,
 ) -> f32 {
-    let gt = M3GlassTokens::from_ctx(ctx);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, m3);
     let tw = fonts.measure_width(label, font_sz, true);
     let bw = (tw + pad_x * 2.0).max(26.0);
     let r = HitRect::new(x, y, bw, bh);
     let hov = r.contains(ctx.hover_x, ctx.hover_y);
-    let (bg_rgb, bg_a, fg_rgb, rim_a) = match style {
+    let (bg_rgb, bg_a, fg_rgb) = match style {
         M3BtnStyle::Filled => {
             let b = if hov {
                 blend_rgb(m3.primary, m3.on_surface, 0.12)
             } else {
                 m3.primary
             };
-            (b, gt.filled_a, m3.on_primary, 42)
+            (b, gt.filled_a, m3.on_primary)
         }
         M3BtnStyle::Tonal => {
             let b = if hov {
@@ -2986,7 +3111,7 @@ fn draw_m3_btn_corners(
             } else {
                 m3.secondary_container
             };
-            (b, gt.container_a, m3.on_secondary_container, 28)
+            (b, gt.container_a, m3.on_secondary_container)
         }
         M3BtnStyle::Subtle => {
             let (b, a) = if hov {
@@ -2995,10 +3120,10 @@ fn draw_m3_btn_corners(
                 (m3.surface_high, gt.surface_high_a)
             };
             let f = if hov { m3.on_surface } else { m3.on_surface_variant };
-            (b, a, f, 20)
+            (b, a, f)
         }
     };
-    fill_m3_surface_corners(pixmap, x, y, bw, bh, corners, bg_rgb, bg_a, op, gt.glass, rim_a);
+    fill_m3_surface_corners(pixmap, x, y, bw, bh, corners, bg_rgb, bg_a, op, None);
     fonts.draw_text_centered_y(
         pixmap,
         x + (bw - tw) * 0.5,
@@ -3135,10 +3260,10 @@ fn draw_page_media(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
 
     // Material 3 Expressive flat surface
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
 
     let px = x + 15.0;
     let py = y + 14.0;
@@ -3286,20 +3411,6 @@ fn draw_page_media(
     let en = is_english(&ctx.app_state.language);
     let tx = px + art_sz + 14.0;
     let tw = (ctrl_x - tx - 10.0).max(60.0);
-    let state_word = if ctx.cached_media.playing {
-        if en { "PLAYING" } else { "DIPUTAR" }
-    } else if ctx.cached_media.has_player {
-        if en { "PAUSED" } else { "DIJEDA" }
-    } else if en {
-        "READY"
-    } else {
-        "SIAP"
-    };
-    let player_disp = if !ctx.cached_media.has_player {
-        if en { "NO PLAYER".to_string() } else { "TIDAK ADA PEMUTAR".to_string() }
-    } else {
-        ctx.cached_media.player_name.to_uppercase()
-    };
     let title_disp = if !ctx.cached_media.has_player {
         if en { "No media playing" } else { "Tidak ada media diputar" }
     } else {
@@ -3315,50 +3426,10 @@ fn draw_page_media(
         ctx.cached_media.artist.as_str()
     };
 
-    // M3 Assist Chip for state + muted player/provider metadata
-    let chip_tw = fonts.measure_width(state_word, 9.4, true);
-    let chip_w = chip_tw + 12.0;
-    let chip_h = 16.0;
-    fill_round_rect(
-        pixmap,
-        tx,
-        py + 1.0,
-        chip_w,
-        chip_h,
-        chip_h * 0.5,
-        alpha_scale(rgba_u8(m3.primary_container, 255), op),
-    );
-    fonts.draw_text_centered_y(
-        pixmap,
-        tx + 6.0,
-        py + 1.0 + chip_h * 0.5,
-        state_word,
-        9.4,
-        true,
-        alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
-        None,
-    );
-    let meta_tag = format!(
-        "{} • {}",
-        player_disp,
-        display_lyric_badge(&ctx.lyric_provider_badge, en)
-    );
-    let meta_x = tx + chip_w + 7.0;
-    let meta_w = (tw - chip_w - 7.0).max(20.0);
-    fonts.draw_text_centered_y(
-        pixmap,
-        meta_x,
-        py + 9.0,
-        &meta_tag,
-        10.0,
-        true,
-        alpha_scale(rgba_u8(m3.primary, 235), op),
-        Some(meta_w),
-    );
     fonts.draw_text_centered_y(
         pixmap,
         tx,
-        py + 30.0,
+        py + 19.5,
         title_disp,
         15.2,
         true,
@@ -3368,7 +3439,7 @@ fn draw_page_media(
     fonts.draw_text_centered_y(
         pixmap,
         tx,
-        py + 48.0,
+        py + 39.5,
         artist_disp,
         12.2,
         false,
@@ -3429,8 +3500,7 @@ fn draw_page_media(
             l_bg,
             l_a,
             op,
-            gt.glass,
-            20,
+            gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -3453,8 +3523,7 @@ fn draw_page_media(
             m3.surface,
             gt.surface_a,
             op,
-            gt.glass,
-            20,
+            gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -3709,8 +3778,8 @@ fn draw_page_notif(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let en = is_english(&ctx.app_state.language);
     let px = x + 15.0;
     let py = y + 11.0;
@@ -3825,8 +3894,7 @@ fn draw_page_notif(
             card_rgb,
             gt.surface_a,
             op,
-            gt.glass,
-            22,
+            gt.card_bg,
         );
 
         let (nr, ng, nb) = item.accent_rgb();
@@ -3924,11 +3992,11 @@ fn draw_page_focus(
     let gap = 8.0;
     let cw = (w - gap) * 0.5;
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
     let en = is_english(&ctx.app_state.language);
 
     // LEFT CARD: POMODORO FOKUS (M3 Expressive Tonal Card)
-    fill_m3_surface_rect(pixmap, x, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    fill_m3_surface_rect(pixmap, x, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let lx = x + 14.0;
     let ly = y + 12.0;
     let lw = cw - 28.0;
@@ -3969,8 +4037,7 @@ fn draw_page_focus(
         m3.surface_high,
         gt.surface_high_a,
         op,
-        gt.glass,
-        20,
+        gt.card_bg,
     );
     fonts.draw_text_centered_y(
         pixmap,
@@ -4051,7 +4118,7 @@ fn draw_page_focus(
 
     // RIGHT CARD: ALARM PENGINGAT (M3 Expressive Tonal Card)
     let rx = x + cw + gap;
-    fill_m3_surface_rect(pixmap, rx, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    fill_m3_surface_rect(pixmap, rx, y, cw, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let rlx = rx + 14.0;
 
     fonts.draw_text_centered_y(
@@ -4176,8 +4243,8 @@ fn draw_page_todo(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let en = is_english(&ctx.app_state.language);
     let px = x + 15.0;
     let py = y + 11.0;
@@ -4198,8 +4265,7 @@ fn draw_page_todo(
         if focused { m3.surface_highest } else { m3.surface_high },
         if focused { gt.surface_highest_a } else { gt.surface_high_a },
         op,
-        gt.glass,
-        24,
+        gt.card_bg,
     );
     hitmap.push(entry_r, UiAction::FocusInput(InputField::Todo));
 
@@ -4278,7 +4344,7 @@ fn draw_page_todo(
             (m3.surface, gt.surface_a)
         };
         let corners = grouped_corners(offset, vis_len, 14.0, 5.0);
-        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.glass, 20);
+        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.card_bg);
 
         // Authentic Material 3 Rounded Checkbox
         let cb_r = HitRect::new(px + 10.0, cy + 7.0, 16.0, 16.0);
@@ -4361,13 +4427,13 @@ fn draw_page_shelf(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let px = x + 15.0;
     let py = y + 11.0;
     let pw = (w - 30.0).max(80.0);
 
-    fill_m3_surface_rect(pixmap, px, py, pw, 35.0, 15.0, m3.surface_high, gt.surface_high_a, op, gt.glass, 24);
+    fill_m3_surface_rect(pixmap, px, py, pw, 35.0, 15.0, m3.surface_high, gt.surface_high_a, op, gt.card_bg);
     let en = is_english(&ctx.app_state.language);
     draw_tab_icon(pixmap, 4, px + 17.0, py + 17.5, alpha_scale(rgba_u8(m3.primary, 250), op));
     fonts.draw_text_centered_y(
@@ -4435,7 +4501,7 @@ fn draw_page_shelf(
             (m3.surface, gt.surface_a)
         };
         let corners = grouped_corners(offset, vis_len, 14.0, 5.0);
-        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.glass, 20);
+        fill_m3_surface_corners(pixmap, px, cy, pw, row_h, corners, row_rgb, row_a, op, gt.card_bg);
 
         let sz_str = &f.size_label;
         let sz_w = fonts.measure_width(sz_str, 10.4, true);
@@ -4510,8 +4576,8 @@ fn draw_page_prayer(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let px = x + 15.0;
     let py = y + 11.0;
     let pw = (w - 30.0).max(80.0);
@@ -4567,8 +4633,7 @@ fn draw_page_prayer(
         if focused { m3.surface_highest } else { m3.surface_high },
         if focused { gt.surface_highest_a } else { gt.surface_high_a },
         op,
-        gt.glass,
-        24,
+        gt.card_bg,
     );
     hitmap.push(entry_r, UiAction::FocusInput(InputField::PrayerSearch));
 
@@ -4622,7 +4687,7 @@ fn draw_page_prayer(
         } else {
             (m3.surface, gt.surface_a)
         };
-        fill_m3_surface_rect(pixmap, cx, card_y, card_w, card_h, 15.0, bg, bg_a, op, gt.glass, if is_next { 36 } else { 20 });
+        fill_m3_surface_rect(pixmap, cx, card_y, card_w, card_h, 15.0, bg, bg_a, op, gt.card_bg);
         if is_next {
             // Subtle active top pill indicator inside upcoming prayer card
             fill_round_rect(
@@ -4682,8 +4747,8 @@ fn draw_page_settings(
     op: f32,
 ) {
     let m3 = ctx.active_m3_palette();
-    let gt = M3GlassTokens::from_ctx(ctx);
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.glass, 32);
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
     let px = x + 15.0;
     let py = y + 9.0;
     let pw = (w - 30.0).max(80.0);
@@ -4732,8 +4797,7 @@ fn draw_page_settings(
         m3.surface,
         gt.surface_a,
         op,
-        gt.glass,
-        22,
+        gt.card_bg,
     );
     fonts.draw_text_centered_y(
         pixmap,
@@ -4794,8 +4858,7 @@ fn draw_page_settings(
         m3.surface,
         gt.surface_a,
         op,
-        gt.glass,
-        22,
+        gt.card_bg,
     );
     let acc_lbl = if en { "Color" } else { "Warna" };
     let lbl_w = fonts.draw_text_centered_y(
@@ -4934,7 +4997,7 @@ fn draw_page_settings(
     let mut ry = list_top;
     for (idx, (label, val, act)) in left_pill_rows.iter().enumerate() {
         let corners = grouped_corners(idx, 6, 14.0, 5.0);
-        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, m3.surface, gt.surface_a, op, gt.glass, 20);
+        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, m3.surface, gt.surface_a, op, gt.card_bg);
         fonts.draw_text_centered_y(
             pixmap,
             px + 12.0,
@@ -4973,7 +5036,7 @@ fn draw_page_settings(
         } else {
             (m3.surface, gt.surface_a)
         };
-        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, bg, bg_a, op, gt.glass, 20);
+        fill_m3_surface_corners(pixmap, px, ry, col_w, row_h, corners, bg, bg_a, op, gt.card_bg);
         fonts.draw_text_centered_y(
             pixmap,
             px + 12.0,
@@ -5004,7 +5067,7 @@ fn draw_page_settings(
         };
         fill_m3_surface_corners(
             pixmap, rx, rry, col_w, row_h, grouped_corners(0, 6, 14.0, 5.0),
-            bg, bg_a, op, gt.glass, 20,
+            bg, bg_a, op, gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -5025,7 +5088,7 @@ fn draw_page_settings(
     {
         fill_m3_surface_corners(
             pixmap, rx, rry, col_w, row_h, grouped_corners(1, 6, 14.0, 5.0),
-            m3.surface, gt.surface_a, op, gt.glass, 20,
+            m3.surface, gt.surface_a, op, gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -5065,7 +5128,7 @@ fn draw_page_settings(
         let style_val = st.lyric_style.replace('_', " ").to_uppercase();
         fill_m3_surface_corners(
             pixmap, rx, rry, col_w, row_h, grouped_corners(2, 6, 14.0, 5.0),
-            m3.surface, gt.surface_a, op, gt.glass, 20,
+            m3.surface, gt.surface_a, op, gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -5108,7 +5171,7 @@ fn draw_page_settings(
         let idx = 3 + s_i;
         fill_m3_surface_corners(
             pixmap, rx, rry, col_w, row_h, grouped_corners(idx, 6, 14.0, 5.0),
-            m3.surface, gt.surface_a, op, gt.glass, 20,
+            m3.surface, gt.surface_a, op, gt.card_bg,
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -5197,5 +5260,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glass_precomposited_source_matches_source_over_pixels() {
+        let shell_rgba = (16u8, 22u8, 28u8, M3_GLASS_SHELL_ALPHA);
+        let card_rgb = (28u8, 38u8, 48u8);
+        let card_a = 112u8;
+
+        let mut pm_over = Pixmap::new(120, 80).unwrap();
+        let mut pm_fast = Pixmap::new(120, 80).unwrap();
+
+        let bg_path = rounded_rect_path(2.0, 2.0, 116.0, 76.0, 18.0).unwrap();
+        let p_over_bg = paint_rgba(shell_rgba.0, shell_rgba.1, shell_rgba.2, shell_rgba.3);
+        let p_fast_bg = paint_rgba_src(shell_rgba.0, shell_rgba.1, shell_rgba.2, shell_rgba.3);
+        pm_over.fill_path(&bg_path, &p_over_bg, FillRule::Winding, Transform::identity(), None);
+        pm_fast.fill_path(&bg_path, &p_fast_bg, FillRule::Winding, Transform::identity(), None);
+
+        fill_m3_surface_rect(&mut pm_over, 12.0, 12.0, 96.0, 56.0, 14.0, card_rgb, card_a, 1.0, None);
+        fill_m3_surface_rect(
+            &mut pm_fast,
+            12.0,
+            12.0,
+            96.0,
+            56.0,
+            14.0,
+            card_rgb,
+            card_a,
+            1.0,
+            Some(shell_rgba),
+        );
+
+        let mut max_diff = 0u8;
+        for (a, b) in pm_over.data().iter().zip(pm_fast.data().iter()) {
+            max_diff = max_diff.max(a.abs_diff(*b));
+        }
+        assert!(
+            max_diff <= 2,
+            "pre-composited BlendMode::Source diverged from SourceOver by {max_diff} (>2)"
+        );
     }
 }

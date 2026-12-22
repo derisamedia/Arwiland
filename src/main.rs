@@ -314,6 +314,7 @@ fn main() {
     let mut leave_collapse_at: Option<Instant> = None;
     let mut sample_notif_idx: usize = 0;
     let mut needs_redraw = true;
+    let mut last_hover_action: Option<UiAction> = None;
 
     win.set_input_region(ctx.cur_w.round() as i32 + 8, ctx.cur_h.round() as i32 + 6);
 
@@ -448,6 +449,7 @@ fn main() {
                     ctx.is_hovered = false;
                     ctx.hover_x = -1.0;
                     ctx.hover_y = -1.0;
+                    last_hover_action = None;
                     hover_expand_at = None;
                     if ctx.expanded
                         && !ctx.app_state.pinned
@@ -487,8 +489,12 @@ fn main() {
                         ctx.interp_pos_sec = frac as f64 * ctx.cached_media.length_secs as f64;
                         needs_redraw = true;
                     } else if ctx.expanded {
-                        // Coalesced to display frame rate (prevents 500-1000Hz mouse DWM stutter on Windows)
-                        needs_redraw = true;
+                        // Only redraw when hovered interactive target changes (avoids pointless full-frame DWM uploads)
+                        let cur_hover = hitmap.hit_test(fx, fy);
+                        if cur_hover != last_hover_action {
+                            last_hover_action = cur_hover;
+                            needs_redraw = true;
+                        }
                     }
                 }
                 WindowEvent::ButtonDown(btn, x, y) => {
@@ -1824,18 +1830,34 @@ fn main() {
             win.set_input_region(iw, ih);
         }
 
-        // 8. Drift-Free Native-Hz Frame-Paced Render & Blit (coalescing high-Hz mouse moves)
-        let active_anim = animating_spring
-            || is_playing
+        // 8. Drift-Free Adaptive Frame-Paced Render & Blit
+        let interactive_anim = animating_spring
             || ctx.vol_osd_remaining > 0.0
             || ctx.notif_toast_remaining > 0.0
             || ctx.lyric_anim_prog < 1.0
             || ctx.media_lyric_anim_prog < 1.0
+            || ctx.media_seek_dragging
+            || ctx.vol_osd_dragging;
+
+        let active_anim = interactive_anim
+            || is_playing
             || hover_expand_at.is_some()
             || leave_collapse_at.is_some()
             || ctx.focused_input.is_some();
 
-        let target_fps = monitor_hz.clamp(60, 144);
+        // Full native refresh rate (60-144Hz) for springs/slides/transitions;
+        // gentle pacing for ambient background playback so Windows DWM isn't hammered unnecessarily.
+        let target_fps = if interactive_anim {
+            monitor_hz.clamp(60, 144)
+        } else if is_playing {
+            if ctx.expanded && ctx.active_tab != ActiveTab::Media {
+                30
+            } else {
+                monitor_hz.clamp(60, 60)
+            }
+        } else {
+            monitor_hz.clamp(60, 144)
+        };
         let frame_budget = Duration::from_micros(1_000_000 / target_fps as u64);
         let since_present = now.duration_since(last_present_at);
         let next_deadline = last_present_at + frame_budget;
@@ -1845,8 +1867,13 @@ fn main() {
             && retry_ready
             && (urgent_redraw || now + Duration::from_micros(400) >= next_deadline)
         {
-            let active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
-            let presented = win.present(&mut pixmap, active_h);
+            let _active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+            last_hover_action = if ctx.expanded && ctx.hover_x >= 0.0 {
+                hitmap.hit_test(ctx.hover_x, ctx.hover_y)
+            } else {
+                None
+            };
+            let presented = win.present_rect(&mut pixmap, hitmap.cur_dirty);
             last_present_at = if urgent_redraw || since_present >= frame_budget * 2 {
                 now
             } else {
@@ -1877,7 +1904,8 @@ fn main() {
             if next_frame > now_after {
                 next_frame.duration_since(now_after).as_micros() as u64
             } else {
-                frame_budget.as_micros().min(8_000) as u64
+                // Previous frame slightly exceeded budget; yield briefly instead of stalling 8ms
+                500
             }
         } else {
             250_000
