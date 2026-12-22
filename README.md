@@ -13,9 +13,9 @@
 
 ### Video Demo
 
-[![Watch Arwiland Video Demo](preview/1.png)](preview/previewvideo.mp4)
+![Arwiland Video Demo](preview/previewvideo.webp)
 
-*[Watch / download the demo video (`preview/previewvideo.mp4`)](preview/previewvideo.mp4)*
+*Full 60fps HD video: [`preview/previewvideo.mp4`](preview/previewvideo.mp4)*
 
 ### Media Player & Compact Mode
 
