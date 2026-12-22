@@ -18,6 +18,18 @@ static LIVE_HW_MUTED: AtomicBool = AtomicBool::new(false);
 static LIVE_HW_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static LAST_USER_VOL_SET_MS: AtomicU64 = AtomicU64::new(0);
 
+static LIVE_HW_BRIGHT: AtomicU32 = AtomicU32::new(80);
+static LIVE_HW_BRIGHT_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static LAST_USER_BRIGHT_SET_MS: AtomicU64 = AtomicU64::new(0);
+
+struct BrightWorkerSignal {
+    pending_bright: AtomicI32, // -1 = none, 0..=100 = target %
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+static BRIGHT_WORKER: OnceLock<Arc<BrightWorkerSignal>> = OnceLock::new();
+
 struct VolWorkerSignal {
     pending_vol: AtomicI32, // -1 = none, 0..=100 = target %
     pending_mute_toggle: AtomicBool,
@@ -359,6 +371,351 @@ pub fn toggle_system_mute() {
     let new_muted = !LIVE_HW_MUTED.load(Ordering::Acquire);
     LIVE_HW_MUTED.store(new_muted, Ordering::Release);
     worker.pending_mute_toggle.store(true, Ordering::Release);
+    worker.cvar.notify_one();
+}
+
+// =============================================================================
+// LIGHTWEIGHT BRIGHTNESS MONITOR & COALESCED SETTER
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+fn find_linux_backlight_dir() -> Option<std::path::PathBuf> {
+    let base = std::path::Path::new("/sys/class/backlight");
+    let entries = fs::read_dir(base).ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("max_brightness").exists())
+        .collect();
+    // Prefer native panel controllers (intel/amdgpu/nvidia) deterministically
+    dirs.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.contains("intel") || name.contains("amdgpu") {
+            0u8
+        } else if name.contains("nvidia") || name.contains("apple") {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    dirs.into_iter().next()
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_backlight_pct(dir: &std::path::Path) -> Option<u32> {
+    let max_b = fs::read_to_string(dir.join("max_brightness"))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    if max_b <= 0.0 {
+        return None;
+    }
+    let cur_b = fs::read_to_string(dir.join("actual_brightness"))
+        .or_else(|_| fs::read_to_string(dir.join("brightness")))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let pct = ((cur_b / max_b) * 100.0).round().clamp(0.0, 100.0) as u32;
+    Some(pct)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_platform_brightness(pct: u32) {
+    let clamped = pct.clamp(1, 100);
+    let arg = format!("{}%", clamped);
+    if let Ok(st) = Command::new("brightnessctl")
+        .args(["-q", "set", &arg])
+        .status()
+    {
+        if st.success() {
+            return;
+        }
+    }
+    // Fallback: GNOME Settings Daemon D-Bus
+    let gdbus_val = format!("<int32 {}>", clamped);
+    if let Ok(st) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.SettingsDaemon.Power",
+            "--object-path",
+            "/org/gnome/SettingsDaemon/Power",
+            "--method",
+            "org.freedesktop.DBus.Properties.Set",
+            "org.gnome.SettingsDaemon.Power.Screen",
+            "Brightness",
+            &gdbus_val,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        if st.success() {
+            return;
+        }
+    }
+    // Fallback: direct sysfs write (if user has backlight write permission)
+    if let Some(dir) = find_linux_backlight_dir() {
+        if let Ok(max_s) = fs::read_to_string(dir.join("max_brightness")) {
+            if let Ok(max_b) = max_s.trim().parse::<f64>() {
+                if max_b > 0.0 {
+                    let target = ((clamped as f64 / 100.0) * max_b).round().max(1.0) as u64;
+                    let _ = fs::write(dir.join("brightness"), target.to_string());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct DisplayBrightness {
+    uc_display_policy: u8,
+    uc_ac_brightness: u8,
+    uc_dc_brightness: u8,
+}
+
+#[cfg(target_os = "windows")]
+fn win_lcd_ioctl(ioctl_code: u32, in_buf: Option<&DisplayBrightness>, out_buf: Option<&mut DisplayBrightness>) -> bool {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let path_utf16: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'\\' as u16,
+        b'L' as u16,
+        b'C' as u16,
+        b'D' as u16,
+        0,
+    ];
+    let access = if in_buf.is_some() {
+        GENERIC_READ | GENERIC_WRITE
+    } else {
+        GENERIC_READ
+    };
+    unsafe {
+        let h = CreateFileW(
+            path_utf16.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if h == INVALID_HANDLE || h == 0 {
+            return false;
+        }
+        let mut returned: u32 = 0;
+        let (in_ptr, in_sz) = match in_buf {
+            Some(b) => (b as *const DisplayBrightness as *const core::ffi::c_void, std::mem::size_of::<DisplayBrightness>() as u32),
+            None => (std::ptr::null(), 0),
+        };
+        let (out_ptr, out_sz) = match out_buf {
+            Some(b) => (b as *mut DisplayBrightness as *mut core::ffi::c_void, std::mem::size_of::<DisplayBrightness>() as u32),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let ok = DeviceIoControl(
+            h,
+            ioctl_code,
+            in_ptr,
+            in_sz,
+            out_ptr,
+            out_sz,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        let _ = CloseHandle(h);
+        ok != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_platform_brightness() -> Option<u32> {
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    let mut db = DisplayBrightness::default();
+    if win_lcd_ioctl(IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, None, Some(&mut db)) {
+        // Policy 1 = AC, 2 = DC, 3 = Both
+        let val = if db.uc_display_policy == 2 {
+            db.uc_dc_brightness
+        } else {
+            db.uc_ac_brightness
+        };
+        Some((val as u32).min(100))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_platform_brightness(pct: u32) {
+    const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+    let v = pct.clamp(1, 100) as u8;
+    let db = DisplayBrightness {
+        uc_display_policy: 3, // apply to both AC & DC
+        uc_ac_brightness: v,
+        uc_dc_brightness: v,
+    };
+    let _ = win_lcd_ioctl(IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, Some(&db), None);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn query_platform_brightness() -> Option<u32> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn apply_platform_brightness(_pct: u32) {}
+
+fn ensure_brightness_threads() -> &'static Arc<BrightWorkerSignal> {
+    BRIGHT_WORKER.get_or_init(|| {
+        let sig = Arc::new(BrightWorkerSignal {
+            pending_bright: AtomicI32::new(-1),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        });
+
+        // 1. Dedicated Coalescing Brightness Setter Thread (zero UI blocking)
+        let worker = Arc::clone(&sig);
+        thread::spawn(move || {
+            let mut last_applied: i32 = -1;
+            loop {
+                let mut v = worker.pending_bright.swap(-1, Ordering::AcqRel);
+                if v < 0 {
+                    let guard = worker.lock.lock().unwrap();
+                    drop(worker.cvar.wait(guard));
+                    continue;
+                }
+                let newer = worker.pending_bright.swap(-1, Ordering::AcqRel);
+                if newer >= 0 {
+                    v = newer;
+                }
+                if v >= 0 && v != last_applied {
+                    last_applied = v;
+                    apply_platform_brightness(v.clamp(1, 100) as u32);
+                }
+            }
+        });
+
+        // 2. Ultra-Lightweight Brightness Monitor Thread (zero subprocess spawns)
+        thread::spawn(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let Some(dir) = find_linux_backlight_dir() else {
+                    return;
+                };
+                if let Some(init_pct) = read_linux_backlight_pct(&dir) {
+                    LIVE_HW_BRIGHT.store(init_pct, Ordering::Release);
+                    LIVE_HW_BRIGHT_INITIALIZED.store(true, Ordering::Release);
+                }
+                loop {
+                    thread::sleep(Duration::from_millis(80));
+                    let since_user_ms = now_epoch_ms()
+                        .saturating_sub(LAST_USER_BRIGHT_SET_MS.load(Ordering::Acquire));
+                    if since_user_ms < 240 {
+                        continue;
+                    }
+                    if let Some(pct) = read_linux_backlight_pct(&dir) {
+                        let since_after = now_epoch_ms()
+                            .saturating_sub(LAST_USER_BRIGHT_SET_MS.load(Ordering::Acquire));
+                        if since_after >= 240 {
+                            LIVE_HW_BRIGHT.store(pct, Ordering::Release);
+                            LIVE_HW_BRIGHT_INITIALIZED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(init_pct) = query_platform_brightness() {
+                    LIVE_HW_BRIGHT.store(init_pct, Ordering::Release);
+                    LIVE_HW_BRIGHT_INITIALIZED.store(true, Ordering::Release);
+                } else {
+                    return;
+                }
+                loop {
+                    thread::sleep(Duration::from_millis(120));
+                    let since_user_ms = now_epoch_ms()
+                        .saturating_sub(LAST_USER_BRIGHT_SET_MS.load(Ordering::Acquire));
+                    if since_user_ms < 240 {
+                        continue;
+                    }
+                    if let Some(pct) = query_platform_brightness() {
+                        let since_after = now_epoch_ms()
+                            .saturating_sub(LAST_USER_BRIGHT_SET_MS.load(Ordering::Acquire));
+                        if since_after >= 240 {
+                            LIVE_HW_BRIGHT.store(pct, Ordering::Release);
+                            LIVE_HW_BRIGHT_INITIALIZED.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                let _ = query_platform_brightness();
+            }
+        });
+
+        sig
+    })
+}
+
+/// Instant, lock-free brightness read for the 60FPS UI tick loop.
+pub fn get_live_brightness_fast() -> (u32, bool) {
+    let _ = ensure_brightness_threads();
+    (
+        LIVE_HW_BRIGHT.load(Ordering::Acquire),
+        LIVE_HW_BRIGHT_INITIALIZED.load(Ordering::Acquire),
+    )
+}
+
+/// Non-blocking coalesced brightness setter (safe to call at 120Hz+ from UI drag handlers).
+pub fn set_system_brightness(percent: u32) {
+    let worker = ensure_brightness_threads();
+    let clamped = percent.clamp(1, 100);
+    LAST_USER_BRIGHT_SET_MS.store(now_epoch_ms(), Ordering::Release);
+    LIVE_HW_BRIGHT.store(clamped, Ordering::Release);
+    LIVE_HW_BRIGHT_INITIALIZED.store(true, Ordering::Release);
+    worker.pending_bright.store(clamped as i32, Ordering::Release);
     worker.cvar.notify_one();
 }
 

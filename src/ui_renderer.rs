@@ -3,7 +3,7 @@ use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use tiny_skia::{
-    BlendMode, Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke,
+    BlendMode, Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke,
     Transform,
 };
 
@@ -50,8 +50,10 @@ pub enum UiAction {
     MediaPlayPause,
     MediaNext,
     MediaSeekBar,
+    SelectMediaSubTab(u8),
     VolMute,
     VolBar,
+    BrightBar,
     NotifTest,
     NotifMarkRead,
     NotifClear,
@@ -78,6 +80,7 @@ pub enum UiAction {
     SettingTogglePosition,
     SettingCycleAnimPreset,
     SettingToggleHoverExpand,
+    SettingToggleHoverShadow,
     SettingCycleLyricProvider(i32),
     SettingCycleLyricStyle,
     SettingCompactWidth(i32),
@@ -96,6 +99,7 @@ pub struct UiHitMap {
     pub pill: HitRect,
     pub seek_bar: HitRect,
     pub vol_bar: HitRect,
+    pub bright_bar: HitRect,
     pub items: Vec<(HitRect, UiAction)>,
     /// Tight pixel bounds `(x0, y0, x1, y1)` of the previously rendered frame on this pixmap.
     pub prev_dirty: (u16, u16, u16, u16),
@@ -108,6 +112,7 @@ impl UiHitMap {
         self.pill = HitRect::default();
         self.seek_bar = HitRect::default();
         self.vol_bar = HitRect::default();
+        self.bright_bar = HitRect::default();
         self.items.clear();
     }
 
@@ -1220,6 +1225,111 @@ pub(crate) fn bottom_compact_strip_path(
     }
 }
 
+/// Soft multi-layer ambient drop shadow rendered strictly behind & outside the island
+/// silhouette when the mouse hovers over the notch/pill/dock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_island_hover_shadow(
+    pixmap: &mut Pixmap,
+    style: &str,
+    is_bottom: bool,
+    x0: f32,
+    y0: f32,
+    ch: f32,
+    w: f32,
+    h: f32,
+    ear_r: f32,
+    shape_r: f32,
+    strength: f32,
+) {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.01 {
+        return;
+    }
+
+    // Build exact silhouette path to mask out the interior so Glass stays crystal-clear
+    let shell_path = if style == "notch" {
+        if is_bottom {
+            bottom_notch_path(x0, ch, w, h - 1.0, ear_r, shape_r)
+        } else {
+            notch_path(x0, w, h - 1.0, ear_r, shape_r)
+        }
+    } else {
+        rounded_rect_path(x0, y0 + 1.0, w, h - 2.0, shape_r)
+    };
+    let Some(shell_path) = shell_path else {
+        return;
+    };
+
+    thread_local! {
+        static SHADOW_MASK: std::cell::RefCell<Option<Mask>> = const { std::cell::RefCell::new(None) };
+    }
+
+    let pw = pixmap.width();
+    let ph = pixmap.height();
+    let y_dir = if is_bottom { -1.0f32 } else { 1.0f32 };
+
+    // 8 Gaussian-weighted soft layers producing a smooth macOS-grade ambient shadow
+    const LAYERS: [(f32, f32, f32); 8] = [
+        (1.8, 1.2, 44.0),
+        (4.0, 2.6, 36.0),
+        (6.8, 4.4, 28.0),
+        (10.0, 6.4, 21.0),
+        (13.8, 8.6, 15.0),
+        (18.0, 11.0, 10.0),
+        (22.8, 13.6, 6.0),
+        (28.0, 16.0, 3.0),
+    ];
+
+    SHADOW_MASK.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_alloc = match guard.as_ref() {
+            Some(m) => m.width() != pw || m.height() != ph,
+            None => true,
+        };
+        if needs_alloc {
+            *guard = Mask::new(pw, ph);
+        }
+        let Some(mask) = guard.as_mut() else {
+            return;
+        };
+        mask.clear();
+        mask.fill_path(&shell_path, FillRule::Winding, true, Transform::identity());
+        mask.invert();
+
+        for (spread, dy, base_a) in LAYERS {
+            let a = (base_a * s).round().clamp(0.0, 255.0) as u8;
+            if a == 0 {
+                continue;
+            }
+            let layer_path = if style == "notch" {
+                let lw = w + spread * 1.45;
+                let lx0 = x0 - spread * 0.725;
+                let lh = (h - 1.0 + dy + spread * 0.48).min(ch - 1.0);
+                let ler = ear_r + spread * 0.30;
+                let lsr = shape_r + spread * 0.55;
+                if is_bottom {
+                    bottom_notch_path(lx0, ch, lw, lh, ler, lsr)
+                } else {
+                    notch_path(lx0, lw, lh, ler, lsr)
+                }
+            } else {
+                let lx0 = x0 - spread * 0.80;
+                let lw = w + spread * 1.60;
+                let lh = h - 2.0 + spread * 1.15;
+                let ly0 = y0 + 1.0 + y_dir * dy - spread * 0.35;
+                rounded_rect_path(lx0, ly0, lw, lh, shape_r + spread * 0.65)
+            };
+            if let Some(lp) = layer_path {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(0, 0, 0, a));
+                paint.blend_mode = BlendMode::DestinationOver;
+                paint.anti_alias = true;
+                pixmap.fill_path(&lp, &paint, FillRule::Winding, Transform::identity(), Some(mask));
+            }
+        }
+    });
+}
+
 pub(crate) fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: (u8, u8, u8, u8)) {
     if rgba.3 == 0 {
         return;
@@ -1961,6 +2071,36 @@ pub(crate) fn format_sec_short(sec: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// Crisp vector sun icon whose rays gently expand & rotate with brightness level (0.0..=1.0).
+pub(crate) fn draw_sun_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    level_frac: f32,
+    rgba: (u8, u8, u8, u8),
+) {
+    let f = level_frac.clamp(0.0, 1.0);
+    let core_r = 3.1 + f * 0.7;
+    fill_circle(pixmap, cx, cy, core_r, rgba);
+
+    let r_in = core_r + 1.9;
+    let r_out = r_in + 1.3 + f * 1.6;
+    let rot = f * PI * 0.35;
+    for i in 0..8 {
+        let a = (i as f32) * (PI * 0.25) + rot;
+        let (sa, ca) = a.sin_cos();
+        draw_line(
+            pixmap,
+            cx + ca * r_in,
+            cy + sa * r_in,
+            cx + ca * r_out,
+            cy + sa * r_out,
+            1.45,
+            rgba,
+        );
+    }
+}
+
 // =============================================================================
 // MAIN ISLAND RENDERER
 // =============================================================================
@@ -2024,62 +2164,89 @@ pub fn render_island(
     let inner_right = x0 + w - pad_x;
 
     let has_vol_osd = !ctx.expanded && ctx.vol_osd_remaining > 0.0;
+    let has_bright_osd = !ctx.expanded && !has_vol_osd && ctx.bright_osd_remaining > 0.0;
     let has_toast = !ctx.expanded
         && !has_vol_osd
+        && !has_bright_osd
         && ctx.active_notif_toast.is_some()
         && ctx.notif_toast_remaining > 0.0;
 
     if has_vol_osd {
         draw_volume_osd(pixmap, fonts, ctx, hitmap, inner_left, inner_right, y0, h);
-        record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
-        return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
+        draw_island_hover_shadow(pixmap, style, is_bottom, x0, y0, ch, w, h, ear_r, shape_r, ctx.hover_shadow);
+        let sp = if ctx.hover_shadow > 0.01 { 32.0 } else { 0.0 };
+        record_dirty_bounds(pixmap, hitmap, x0 - sp, y0 - sp, w + sp * 2.0, h + sp * 2.0);
+        return ((h + sp).ceil() as u16 + 4).min(pixmap.height() as u16);
+    }
+
+    if has_bright_osd {
+        draw_brightness_osd(pixmap, fonts, ctx, hitmap, inner_left, inner_right, y0, h);
+        draw_island_hover_shadow(pixmap, style, is_bottom, x0, y0, ch, w, h, ear_r, shape_r, ctx.hover_shadow);
+        let sp = if ctx.hover_shadow > 0.01 { 32.0 } else { 0.0 };
+        record_dirty_bounds(pixmap, hitmap, x0 - sp, y0 - sp, w + sp * 2.0, h + sp * 2.0);
+        return ((h + sp).ceil() as u16 + 4).min(pixmap.height() as u16);
     }
 
     if has_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
             draw_live_notification_toast(pixmap, fonts, ctx, notif, inner_left, inner_right, y0, h);
-            record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
-            return (h.ceil() as u16 + 4).min(pixmap.height() as u16);
+            draw_island_hover_shadow(pixmap, style, is_bottom, x0, y0, ch, w, h, ear_r, shape_r, ctx.hover_shadow);
+            let sp = if ctx.hover_shadow > 0.01 { 32.0 } else { 0.0 };
+            record_dirty_bounds(pixmap, hitmap, x0 - sp, y0 - sp, w + sp * 2.0, h + sp * 2.0);
+            return ((h + sp).ceil() as u16 + 4).min(pixmap.height() as u16);
         }
     }
 
     let bar_y = if is_bottom { ch - COMPACT_H as f32 } else { 0.0 };
+    let body_x = x0 + 20.0;
+    let body_w = (w - 40.0).max(120.0);
 
-    if !is_bottom {
-        draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y);
-    }
-
+    // Crossfade the compact bar (lyrics/clock/visualizer) into the centered top M3 navigation header
+    let compact_op = (1.0 - raw_prog * 2.5).clamp(0.0, 1.0);
+    let header_op = if ctx.expanded {
+        ((raw_prog - 0.14) / 0.50).clamp(0.0, 1.0)
+    } else {
+        ((raw_prog - 0.25) / 0.55).clamp(0.0, 1.0)
+    };
     let body_opacity = if ctx.expanded {
         ((raw_prog - 0.12) / 0.88).clamp(0.0, 1.0)
     } else {
         ((raw_prog - 0.22) / 0.78).clamp(0.0, 1.0)
     };
 
+    if !is_bottom {
+        if compact_op > 0.02 {
+            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+        }
+        if header_op > 0.02 {
+            let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
+            draw_expanded_header(pixmap, fonts, ctx, hitmap, body_x, hdr_y, body_w, header_op);
+        }
+    }
+
     if body_opacity > 0.02 && h > COMPACT_H as f32 + 24.0 {
         let row_bytes = pixmap.width() as usize * 4;
         let bar_top_u = (bar_y.floor().max(0.0) as usize).min(pixmap.height() as usize);
 
         let slide_y = (1.0 - raw_prog) * 6.0;
-        let body_x = x0 + 20.0;
-        let body_w = (w - 40.0).max(120.0);
-        let (body_y, body_h) = if is_bottom {
-            let by = y0 + 12.0 - slide_y;
-            let bh = (bar_y - 4.0) - by;
-            (by, bh)
+        let (page_y, page_h) = if is_bottom {
+            let py = y0 + 12.0 - slide_y;
+            let ph = (bar_y - 6.0) - py;
+            (py, ph)
         } else {
-            let by = COMPACT_H as f32 + 4.0 + slide_y;
-            let bh = h - by - 12.0;
-            (by, bh)
+            let py = COMPACT_H as f32 + 4.0 + slide_y;
+            let ph = h - py - 12.0;
+            (py, ph)
         };
-        draw_expanded_body(
+        draw_expanded_pages(
             pixmap,
             fonts,
             ctx,
             hitmap,
             body_x,
-            body_y,
+            page_y,
             body_w,
-            body_h,
+            page_h,
             body_opacity,
         );
 
@@ -2089,7 +2256,7 @@ pub fn render_island(
             if cut_y > 0 {
                 pixmap.data_mut()[..cut_y * row_bytes].fill(0);
             }
-            // Restore clean bottom strip behind the bottom compact bar so body never bleeds into it
+            // Restore clean bottom strip behind the bottom header/compact bar so body never bleeds into it
             if bar_top_u < pixmap.height() as usize {
                 pixmap.data_mut()[bar_top_u * row_bytes..].fill(0);
                 if let Some(strip) =
@@ -2109,11 +2276,20 @@ pub fn render_island(
     }
 
     if is_bottom {
-        draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y);
+        if compact_op > 0.02 {
+            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+        }
+        if header_op > 0.02 {
+            let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
+            draw_expanded_header(pixmap, fonts, ctx, hitmap, body_x, hdr_y, body_w, header_op);
+        }
     }
 
-    record_dirty_bounds(pixmap, hitmap, x0, y0, w, h);
-    (h.ceil() as u16 + 4).min(pixmap.height() as u16)
+    draw_island_hover_shadow(pixmap, style, is_bottom, x0, y0, ch, w, h, ear_r, shape_r, ctx.hover_shadow);
+
+    let sp = if ctx.hover_shadow > 0.01 { 32.0 } else { 0.0 };
+    record_dirty_bounds(pixmap, hitmap, x0 - sp, y0 - sp, w + sp * 2.0, h + sp * 2.0);
+    ((h + sp).ceil() as u16 + 4).min(pixmap.height() as u16)
 }
 
 fn draw_compact_top_bar(
@@ -2123,7 +2299,12 @@ fn draw_compact_top_bar(
     inner_left: f32,
     inner_right: f32,
     bar_y: f32,
+    op: f32,
 ) {
+    let op = op.clamp(0.0, 1.0);
+    if op <= 0.01 {
+        return;
+    }
     let center_y = bar_y + COMPACT_H as f32 * 0.5;
     let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
     let m3 = ctx.active_m3_palette();
@@ -2146,7 +2327,7 @@ fn draw_compact_top_bar(
             } else {
                 rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.20), 230)
             };
-            fill_round_rect(pixmap, bx, by, bar_w, bh, 1.3, col);
+            fill_round_rect(pixmap, bx, by, bar_w, bh, 1.3, alpha_scale(col, op));
         }
         left_cursor += 3.0 * (bar_w + gap) + 6.5;
     } else {
@@ -2161,7 +2342,7 @@ fn draw_compact_top_bar(
         } else {
             rgba_u8(m3.primary, 210)
         };
-        fill_circle(pixmap, left_cursor + 4.0, center_y, 3.3, dot_col);
+        fill_circle(pixmap, left_cursor + 4.0, center_y, 3.3, alpha_scale(dot_col, op));
         left_cursor += 13.0;
     }
 
@@ -2185,7 +2366,7 @@ fn draw_compact_top_bar(
         &time_display,
         13.2,
         true,
-        time_col,
+        alpha_scale(time_col, op),
         None,
     );
     left_cursor += tw + 8.0;
@@ -2203,7 +2384,7 @@ fn draw_compact_top_bar(
             pill_w,
             pill_h,
             pill_h * 0.5,
-            rgba_u8(m3.primary_container, 255),
+            alpha_scale(rgba_u8(m3.primary_container, 255), op),
         );
         fonts.draw_text_centered_y(
             pixmap,
@@ -2212,7 +2393,7 @@ fn draw_compact_top_bar(
             &b_txt,
             10.4,
             true,
-            rgba_u8(m3.on_primary_container, 255),
+            alpha_scale(rgba_u8(m3.on_primary_container, 255), op),
             None,
         );
         left_cursor += pill_w + 8.0;
@@ -2233,7 +2414,7 @@ fn draw_compact_top_bar(
             let (nr, ng, nb) = notif.accent_rgb();
             let t_in = ctx.notif_anim_prog.clamp(0.0, 1.0) as f32;
             let ease_in = ease_in_out(t_in);
-            let vis = ease_in.clamp(0.0, 1.0);
+            let vis = (ease_in * op).clamp(0.0, 1.0);
             let slide_y = (1.0 - ease_in) * 10.0;
 
             let pill_txt = if notif.body.is_empty() {
@@ -2304,6 +2485,7 @@ fn draw_compact_top_bar(
     } else if is_playing && !ctx.cur_lyric.is_empty() {
         let t = ctx.lyric_anim_prog.clamp(0.0, 1.0) as f32;
         let ease = 1.0 - (1.0 - t).powi(3);
+        let vis = ease * op;
         let char_len = ctx.cur_lyric.chars().count();
         let lyr_size = if char_len > 58 {
             11.8
@@ -2321,7 +2503,7 @@ fn draw_compact_top_bar(
             let prev_w = fonts.measure_width(&ctx.prev_lyric, lyr_size, true);
             let prev_x = (inner_right - 3.0 - prev_w).max(left_cursor);
             let prev_y = rest_baseline - 13.0 * ease;
-            let prev_a = ((1.0 - ease).powi(2) * 215.0) as u8;
+            let prev_a = ((1.0 - ease).powi(2) * 215.0 * op) as u8;
             fonts.draw_text_clipped(
                 pixmap,
                 prev_x,
@@ -2342,9 +2524,9 @@ fn draw_compact_top_bar(
                 let active = i <= ctx.active_word_idx;
                 let r = if active { 3.5 } else { 2.8 };
                 let col = if active {
-                    rgba_u8(m3.primary, (248.0 * ease) as u8)
+                    rgba_u8(m3.primary, (248.0 * vis) as u8)
                 } else {
-                    rgba_u8(m3.on_surface_variant, (115.0 * ease) as u8)
+                    rgba_u8(m3.on_surface_variant, (115.0 * vis) as u8)
                 };
                 fill_circle(pixmap, dx, center_y + slide_in_y, r, col);
             }
@@ -2376,16 +2558,16 @@ fn draw_compact_top_bar(
                 (inner_right - 3.0 - total_w).max(left_cursor)
             };
 
-            let hi_col = rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.30), (255.0 * ease) as u8);
+            let hi_col = rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.30), (255.0 * vis) as u8);
 
             for (idx, ww, rel_x) in word_pos {
                 let text = &ctx.lyric_words[idx].text;
                 let wx = base_x + rel_x;
                 if idx < ctx.active_word_idx {
                     let col = if lyric_style == "cinema_glow" {
-                        rgba_u8(m3.on_surface_variant, (155.0 * ease) as u8)
+                        rgba_u8(m3.on_surface_variant, (155.0 * vis) as u8)
                     } else {
-                        rgba_u8(m3.on_surface, (245.0 * ease) as u8)
+                        rgba_u8(m3.on_surface, (245.0 * vis) as u8)
                     };
                     fonts.draw_text_clipped(pixmap, wx, baseline, text, lyr_size, true, col, Some(lyric_clip));
                 } else if idx == ctx.active_word_idx {
@@ -2406,7 +2588,7 @@ fn draw_compact_top_bar(
                                 gx1 - gx0,
                                 18.0,
                                 9.0,
-                                rgba_u8(m3.primary_container, (215.0 * ease) as u8),
+                                rgba_u8(m3.primary_container, (215.0 * vis) as u8),
                             );
                         }
                     }
@@ -2417,7 +2599,7 @@ fn draw_compact_top_bar(
                         text,
                         lyr_size,
                         true,
-                        rgba_u8(m3.on_surface_variant, (140.0 * ease) as u8),
+                        rgba_u8(m3.on_surface_variant, (140.0 * vis) as u8),
                         Some(lyric_clip),
                     );
                     let fill_w = if lyric_style == "cinema_glow" {
@@ -2432,7 +2614,7 @@ fn draw_compact_top_bar(
                         lyric_clip.h,
                     );
                     let fg_hi = if lyric_style == "cinema_glow" {
-                        rgba_u8(m3.on_primary_container, (255.0 * ease) as u8)
+                        rgba_u8(m3.on_primary_container, (255.0 * vis) as u8)
                     } else {
                         hi_col
                     };
@@ -2446,7 +2628,7 @@ fn draw_compact_top_bar(
                         text,
                         lyr_size,
                         true,
-                        rgba_u8(m3.on_surface_variant, (dim_a * ease) as u8),
+                        rgba_u8(m3.on_surface_variant, (dim_a * vis) as u8),
                         Some(lyric_clip),
                     );
                 }
@@ -2467,7 +2649,7 @@ fn draw_compact_top_bar(
                 &ctx.cur_lyric,
                 lyr_size,
                 true,
-                rgba_u8(m3.on_surface, (250.0 * ease) as u8),
+                rgba_u8(m3.on_surface, (250.0 * vis) as u8),
                 Some(lyric_clip),
             );
         }
@@ -2493,7 +2675,7 @@ fn draw_compact_top_bar(
             &truncated,
             12.6,
             false,
-            rgba_u8(m3.on_surface_variant, 238),
+            alpha_scale(rgba_u8(m3.on_surface_variant, 238), op),
             Some(lyric_clip),
         );
     }
@@ -2649,6 +2831,110 @@ fn draw_volume_osd(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_brightness_osd(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    hitmap: &mut UiHitMap,
+    inner_left: f32,
+    inner_right: f32,
+    y0: f32,
+    h: f32,
+) {
+    let m3 = ctx.active_m3_palette();
+    let accent_rgb = m3.primary;
+    let badge_bg = m3.primary_container;
+    let icon_rgb = m3.on_primary_container;
+    let ease = (1.0 - (1.0 - ctx.bright_osd_anim_prog.clamp(0.0, 1.0)).powi(3)) as f32;
+    let cy = y0 + h * 0.5;
+    let frac = (ctx.disp_brightness_pct as f32 / 100.0).clamp(0.0, 1.0);
+
+    // M3 Expressive tonal squircle sun badge
+    let badge_sz = 32.0;
+    let badge_x = inner_left;
+    let badge_y = cy - badge_sz * 0.5;
+    fill_round_rect(
+        pixmap,
+        badge_x,
+        badge_y,
+        badge_sz,
+        badge_sz,
+        12.0,
+        alpha_scale(rgba_u8(badge_bg, 255), ease),
+    );
+    let icon_col = alpha_scale(rgba_u8(icon_rgb, 255), ease);
+    draw_sun_icon(pixmap, badge_x + badge_sz * 0.5, cy, frac, icon_col);
+
+    let pct_str = format!("{}%", ctx.disp_brightness_pct.round().clamp(0.0, 100.0) as u32);
+    let pw = fonts.measure_width(&pct_str, 13.4, true);
+    let pct_col = alpha_scale(rgba_u8(m3.on_surface, 252), ease);
+    fonts.draw_text_centered_y(pixmap, inner_right - pw - 2.0, cy, &pct_str, 13.4, true, pct_col, None);
+
+    // M3 Expressive Thick Slider matching draw_volume_osd
+    let slider_left = badge_x + badge_sz + 12.0;
+    let slider_right = (inner_right - 48.0).max(slider_left + 60.0);
+    let slider_w = slider_right - slider_left;
+    let track_h = if ctx.bright_osd_dragging { 12.0 } else { 10.0 };
+    let track_y = cy - track_h * 0.5;
+    let thumb_w = if ctx.bright_osd_dragging { 5.2 } else { 4.4 };
+    let thumb_h = if ctx.bright_osd_dragging { 22.5 } else { 20.0 };
+    let gap = 5.0f32;
+    let bar_hit = HitRect::new(slider_left, cy - 15.0, slider_w, 30.0);
+    hitmap.bright_bar = bar_hit;
+    hitmap.push(bar_hit, UiAction::BrightBar);
+
+    let thumb_x = (slider_left + slider_w * frac).clamp(slider_left + thumb_w * 0.5, slider_right - thumb_w * 0.5);
+
+    let act_w = (thumb_x - thumb_w * 0.5 - gap - slider_left).max(0.0);
+    if act_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            slider_left,
+            track_y,
+            act_w,
+            track_h,
+            (r_out, 3.0, 3.0, r_out),
+            alpha_scale(rgba_u8(accent_rgb, 255), ease),
+        );
+    }
+
+    let inact_x = thumb_x + thumb_w * 0.5 + gap;
+    let inact_w = (slider_right - inact_x).max(0.0);
+    if inact_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            inact_x,
+            track_y,
+            inact_w,
+            track_h,
+            (3.0, r_out, r_out, 3.0),
+            alpha_scale(rgba_u8(m3.surface_highest, 255), ease),
+        );
+    }
+    if frac < 0.96 {
+        fill_circle(
+            pixmap,
+            slider_right - track_h * 0.5,
+            cy,
+            2.1,
+            alpha_scale(rgba_u8(accent_rgb, 210), ease),
+        );
+    }
+
+    fill_round_rect(
+        pixmap,
+        thumb_x - thumb_w * 0.5,
+        cy - thumb_h * 0.5,
+        thumb_w,
+        thumb_h,
+        thumb_w * 0.5,
+        alpha_scale(rgba_u8(accent_rgb, 255), ease),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_live_notification_toast(
     pixmap: &mut Pixmap,
     fonts: &mut FontEngine,
@@ -2760,7 +3046,7 @@ fn draw_live_notification_toast(
 // =============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn draw_expanded_body(
+fn draw_expanded_header(
     pixmap: &mut Pixmap,
     fonts: &mut FontEngine,
     ctx: &RuntimeContext,
@@ -2768,7 +3054,6 @@ fn draw_expanded_body(
     x: f32,
     y: f32,
     w: f32,
-    avail_h: f32,
     op: f32,
 ) {
     let hdr_h = 30.0;
@@ -2802,10 +3087,63 @@ fn draw_expanded_body(
         nav_total_w += tw + 2.0;
     }
 
-    // M3 Expressive Floating Toolbar Nav Rail (`surfaceContainerHigh`)
+    // M3 Tonal Icon Buttons (Settings, Pin, Quit)
+    let btn_sz = 27.0;
+    let btn_gap = 5.5;
+    let actions = [
+        (1u8, UiAction::ToggleSettings, ctx.active_tab == ActiveTab::Settings),
+        (2u8, UiAction::TogglePin, ctx.app_state.pinned),
+        (3u8, UiAction::Quit, false),
+    ];
+    let total_act_w = actions.len() as f32 * btn_sz + (actions.len() as f32 - 1.0) * btn_gap;
+    let act_start_x = x + w - total_act_w;
+    let ay = y + (hdr_h - btn_sz) * 0.5;
+
+    // Centered M3 Expressive Floating Toolbar Nav Rail (`surfaceContainerHigh`)
+    let ideal_nav_x = x + (w - nav_total_w) * 0.5;
+    let max_nav_x = (act_start_x - nav_total_w - 8.0).max(x);
+    let nav_x = ideal_nav_x.min(max_nav_x).max(x);
+
+    // Optional left-side M3 tonal clock/battery balance chip when battery exists & room permits
+    if let Some(batt_pct) = ctx.cached_metrics.battery_percent {
+        let batt_txt = format!("{}%", batt_pct.min(100));
+        let btw = fonts.measure_width(&batt_txt, 10.6, true);
+        let pill_w = btw + 20.0;
+        if x + pill_w + 10.0 <= nav_x {
+            let is_chg = ctx.cached_metrics.battery_charging;
+            let (bg_rgb, bg_a, fg_rgb) = if is_chg {
+                (m3.primary_container, gt.container_a, m3.on_primary_container)
+            } else {
+                (m3.surface_high, gt.surface_high_a, m3.on_surface_variant)
+            };
+            fill_m3_surface_rect(
+                pixmap,
+                x,
+                ay + 1.0,
+                pill_w,
+                btn_sz - 2.0,
+                (btn_sz - 2.0) * 0.5,
+                bg_rgb,
+                bg_a,
+                op,
+                gt.shell_bg,
+            );
+            fonts.draw_text_centered_y(
+                pixmap,
+                x + 10.0,
+                y + hdr_h * 0.5,
+                &batt_txt,
+                10.6,
+                true,
+                alpha_scale(rgba_u8(fg_rgb, 250), op),
+                None,
+            );
+        }
+    }
+
     fill_m3_surface_rect(
         pixmap,
-        x,
+        nav_x,
         y,
         nav_total_w,
         hdr_h,
@@ -2816,7 +3154,7 @@ fn draw_expanded_body(
         gt.shell_bg,
     );
 
-    let mut tx = x + 3.0;
+    let mut tx = nav_x + 3.0;
     for (i, (tid, _)) in tab_defs.iter().take(visible_tab_count).enumerate() {
         let tw = tab_widths[i];
         let pill_r = HitRect::new(tx, y + 2.0, tw, hdr_h - 4.0);
@@ -2898,18 +3236,7 @@ fn draw_expanded_body(
         tx += tw + 2.0;
     }
 
-    // M3 Tonal Icon Buttons (Startup, Settings, Pin, Quit)
-    let btn_sz = 27.0;
-    let btn_gap = 5.5;
-    let actions = [
-        (0u8, UiAction::ToggleStartup, ctx.app_state.run_on_startup),
-        (1u8, UiAction::ToggleSettings, ctx.active_tab == ActiveTab::Settings),
-        (2u8, UiAction::TogglePin, ctx.app_state.pinned),
-        (3u8, UiAction::Quit, false),
-    ];
-    let total_act_w = actions.len() as f32 * btn_sz + (actions.len() as f32 - 1.0) * btn_gap;
-    let mut ax = x + w - total_act_w;
-    let ay = y + (hdr_h - btn_sz) * 0.5;
+    let mut ax = act_start_x;
 
     for (icon_k, act, is_on) in actions {
         let r = HitRect::new(ax, ay, btn_sz, btn_sz);
@@ -2943,9 +3270,23 @@ fn draw_expanded_body(
         hitmap.push(r, act);
         ax += btn_sz + btn_gap;
     }
+}
 
-    let page_y = y + hdr_h + 8.0;
-    let page_h = (avail_h - hdr_h - 8.0).max(40.0);
+#[allow(clippy::too_many_arguments)]
+fn draw_expanded_pages(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    hitmap: &mut UiHitMap,
+    x: f32,
+    page_y: f32,
+    w: f32,
+    avail_h: f32,
+    op: f32,
+) {
+    let m3 = ctx.active_m3_palette();
+    let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
+    let page_h = avail_h.max(40.0);
     let page_x = x + ctx.page_slide_x as f32;
     let page_op = (op * ctx.page_slide_fade.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0);
 
@@ -4964,10 +5305,10 @@ fn draw_page_settings(
     };
 
     // Material 3 Expressive Grouped List Rows (`14px` outer / `5px` inner, `2.5px` gap)
-    let row_h = 29.5;
+    let row_h = 29.0;
     let row_gap = 2.5;
     let row_stride = row_h + row_gap;
-    let btn_h = 21.5;
+    let btn_h = 21.0;
     let btn_y_off = (row_h - btn_h) * 0.5;
     let list_top = acc_y + acc_h + 7.0;
 
@@ -5196,6 +5537,65 @@ fn draw_page_settings(
             M3BtnStyle::Tonal, (4.0, 10.75, 10.75, 4.0), &m3, op, *act_plus,
         );
         rry += row_stride;
+    }
+
+    // Bottom 2-column M3 switch row: Run on Startup (left) | Hover Shadow (right)
+    let start_y = ry.max(rry) + 5.0;
+    let start_h = 30.0;
+    let bottom_switches = [
+        (
+            px,
+            if en { "Run on Startup" } else { "Mulai saat Login" },
+            st.run_on_startup,
+            UiAction::ToggleStartup,
+        ),
+        (
+            rx,
+            if en { "Expand Shadow" } else { "Bayangan Expand" },
+            st.hover_shadow_enabled,
+            UiAction::SettingToggleHoverShadow,
+        ),
+    ];
+    for (bx, label, is_on, act) in bottom_switches {
+        let row_r = HitRect::new(bx, start_y, col_w, start_h);
+        let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
+        let (sbg, sbg_a) = if hov {
+            (m3.surface_high, gt.surface_high_a)
+        } else {
+            (m3.surface, gt.surface_a)
+        };
+        fill_m3_surface_corners(
+            pixmap,
+            bx,
+            start_y,
+            col_w,
+            start_h,
+            (14.0, 14.0, 14.0, 14.0),
+            sbg,
+            sbg_a,
+            op,
+            gt.card_bg,
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            bx + 12.0,
+            start_y + start_h * 0.5,
+            label,
+            11.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface, 245), op),
+            None,
+        );
+        draw_m3_switch(
+            pixmap,
+            bx + col_w - 44.0,
+            start_y + (start_h - 20.0) * 0.5,
+            is_on,
+            hov,
+            &m3,
+            op,
+        );
+        hitmap.push(row_r, act);
     }
 }
 

@@ -536,6 +536,8 @@ pub struct AppState {
     pub compact_width: i32,
     #[serde(default = "default_true")]
     pub hover_expand: bool,
+    #[serde(default = "default_true")]
+    pub hover_shadow_enabled: bool,
     #[serde(default = "default_lyric_provider")]
     pub lyric_provider: String,
     #[serde(default = "default_lyric_style")]
@@ -612,6 +614,7 @@ impl Default for AppState {
             anim_preset: "smooth".to_string(),
             compact_width: 300,
             hover_expand: true,
+            hover_shadow_enabled: true,
             lyric_provider: "auto".to_string(),
             lyric_style: "word_bounce".to_string(),
             lyric_offset_ms: 0,

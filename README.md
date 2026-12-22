@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Ultra-Lightweight Pure-Rust Dynamic Island &amp; Living Notch for Linux and Windows 10/11</strong><br>
-  <code>v0.0.3</code> | Pure Rust | Zero GTK4 | Zero Electron | Zero External DLLs
+  <code>v0.0.4</code> | Pure Rust | Zero GTK4 | Zero Electron | Zero External DLLs
 </p>
 
 **Arwiland** is a cross-platform *Dynamic Island* and *Living Notch* application built entirely in **Pure Rust**. It uses a native graphics renderer (`tiny-skia` + `fontdue`) with direct operating system integration via **X11 / D-Bus** on Linux and **Win32 / WinRT (SMTC & CoreAudio)** on Windows 10/11, engineered for minimal memory footprint and responsive animations up to 144 Hz.

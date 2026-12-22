@@ -42,7 +42,10 @@ use state::{
     prayer_display_name, resolve_accent_palette, set_autostart_enabled, ShelfFile, TodoItem,
     ACCENT_PRESETS,
 };
-use sysinfo::{get_live_volume_fast, set_system_volume, toggle_system_mute};
+use sysinfo::{
+    get_live_brightness_fast, get_live_volume_fast, set_system_brightness, set_system_volume,
+    toggle_system_mute,
+};
 use ui_renderer::{render_island, FontEngine, UiAction, UiHitMap};
 #[cfg(target_os = "windows")]
 use win32_window::{Win32OverlayWindow as OverlayWindow, WindowEvent};
@@ -97,7 +100,7 @@ fn update_target_size(ctx: &mut RuntimeContext) {
         ctx.expanded_target_h = exp_h;
         ctx.target_w = EXPANDED_W;
         ctx.target_h = exp_h;
-    } else if ctx.vol_osd_remaining > 0.0 {
+    } else if ctx.vol_osd_remaining > 0.0 || ctx.bright_osd_remaining > 0.0 {
         ctx.target_w = VOL_OSD_W;
         ctx.target_h = VOL_OSD_H;
     } else if ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0 {
@@ -439,7 +442,11 @@ fn main() {
                     ctx.hover_y = y as f32;
                     leave_collapse_at = None;
                     win.raise();
-                    if !ctx.expanded && ctx.app_state.hover_expand && ctx.vol_osd_remaining <= 0.0 {
+                    if !ctx.expanded
+                        && ctx.app_state.hover_expand
+                        && ctx.vol_osd_remaining <= 0.0
+                        && ctx.bright_osd_remaining <= 0.0
+                    {
                         hover_expand_at = Some(now);
                     }
                     needs_redraw = true;
@@ -456,6 +463,7 @@ fn main() {
                         && ctx.app_state.auto_collapse
                         && !ctx.media_seek_dragging
                         && !ctx.vol_osd_dragging
+                        && !ctx.bright_osd_dragging
                         && ctx.focused_input.is_none()
                     {
                         leave_collapse_at = Some(now);
@@ -480,6 +488,18 @@ fn main() {
                             ctx.vol_osd_remaining = 2.2;
                         }
                         set_system_volume(pct);
+                        needs_redraw = true;
+                    } else if ctx.bright_osd_dragging && hitmap.bright_bar.w > 1.0 {
+                        let frac =
+                            ((fx - hitmap.bright_bar.x) / hitmap.bright_bar.w).clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round().clamp(1.0, 100.0) as u32;
+                        ctx.cur_brightness_pct = pct;
+                        ctx.disp_brightness_pct = pct as f64;
+                        ctx.last_bright_set_at = Some(now);
+                        if !ctx.expanded {
+                            ctx.bright_osd_remaining = 2.2;
+                        }
+                        set_system_brightness(pct);
                         needs_redraw = true;
                     } else if ctx.media_seek_dragging
                         && hitmap.seek_bar.w > 1.0
@@ -528,6 +548,19 @@ fn main() {
                                             ctx.last_vol_set_at = Some(now);
                                             ctx.vol_osd_remaining = 2.2;
                                             toggle_system_mute();
+                                        }
+                                        UiAction::BrightBar => {
+                                            ctx.bright_osd_dragging = true;
+                                            let frac = ((fx - hitmap.bright_bar.x)
+                                                / hitmap.bright_bar.w)
+                                                .clamp(0.0, 1.0);
+                                            let pct =
+                                                (frac * 100.0).round().clamp(1.0, 100.0) as u32;
+                                            ctx.cur_brightness_pct = pct;
+                                            ctx.disp_brightness_pct = pct as f64;
+                                            ctx.last_bright_set_at = Some(now);
+                                            ctx.bright_osd_remaining = 2.2;
+                                            set_system_brightness(pct);
                                         }
                                         _ => expand_island(&mut ctx, &notif_hub),
                                     }
@@ -603,6 +636,13 @@ fn main() {
                                                 frac as f64 * ctx.cached_media.length_secs as f64;
                                         }
                                     }
+                                    UiAction::SelectMediaSubTab(idx) => {
+                                        let next = idx.min(1);
+                                        if ctx.media_sub_tab != next {
+                                            ctx.media_sub_tab = next;
+                                            ctx.media_sub_vel += if next == 1 { 5.2 } else { -5.2 };
+                                        }
+                                    }
                                     UiAction::VolBar => {
                                         ctx.vol_osd_dragging = true;
                                         let frac = ((fx - hitmap.vol_bar.x) / hitmap.vol_bar.w)
@@ -618,6 +658,17 @@ fn main() {
                                         ctx.cur_volume_muted = !ctx.cur_volume_muted;
                                         ctx.last_vol_set_at = Some(now);
                                         toggle_system_mute();
+                                    }
+                                    UiAction::BrightBar => {
+                                        ctx.bright_osd_dragging = true;
+                                        let frac = ((fx - hitmap.bright_bar.x)
+                                            / hitmap.bright_bar.w)
+                                            .clamp(0.0, 1.0);
+                                        let pct = (frac * 100.0).round().clamp(1.0, 100.0) as u32;
+                                        ctx.cur_brightness_pct = pct;
+                                        ctx.disp_brightness_pct = pct as f64;
+                                        ctx.last_bright_set_at = Some(now);
+                                        set_system_brightness(pct);
                                     }
                                     UiAction::NotifTest => {
                                         let en = is_english(&ctx.app_state.language);
@@ -884,6 +935,11 @@ fn main() {
                                         ctx.app_state.hover_expand = !ctx.app_state.hover_expand;
                                         ctx.app_state.save();
                                     }
+                                    UiAction::SettingToggleHoverShadow => {
+                                        ctx.app_state.hover_shadow_enabled =
+                                            !ctx.app_state.hover_shadow_enabled;
+                                        ctx.app_state.save();
+                                    }
                                     UiAction::SettingCycleLyricProvider(delta) => {
                                         ctx.app_state.lyric_provider =
                                             cycle_lyric_provider(&ctx.app_state.lyric_provider, delta)
@@ -909,6 +965,7 @@ fn main() {
                                     UiAction::SettingSelectTheme(theme) => {
                                         ctx.app_state.ui_theme = theme.as_str().to_string();
                                         ctx.app_state.save();
+                                        update_target_size(&mut ctx);
                                     }
                                     UiAction::SettingToggleDynamicColor => {
                                         ctx.app_state.dynamic_color = !ctx.app_state.dynamic_color;
@@ -1013,10 +1070,17 @@ fn main() {
                                 wake_background_monitor();
                             });
                         }
-                        // Scroll Up (list scrolling only in Notif / Todo / Shelf when expanded)
-                        4 => {
+                        // Scroll Up / Swipe Left (switches Media sub-tab to Player, or scrolls lists)
+                        4 | 6 => {
                             if ctx.expanded {
                                 match ctx.active_tab {
+                                    ActiveTab::Media => {
+                                        if ctx.media_sub_tab != 0 {
+                                            ctx.media_sub_tab = 0;
+                                            ctx.media_sub_vel -= 5.2;
+                                            needs_redraw = true;
+                                        }
+                                    }
                                     ActiveTab::Notif => {
                                         let prev = ctx.notif_scroll_idx;
                                         ctx.notif_scroll_idx = ctx.notif_scroll_idx.saturating_sub(1);
@@ -1042,10 +1106,17 @@ fn main() {
                                 }
                             }
                         }
-                        // Scroll Down (list scrolling only in Notif / Todo / Shelf when expanded)
-                        5 => {
+                        // Scroll Down / Swipe Right (switches Media sub-tab to Lyrics, or scrolls lists)
+                        5 | 7 => {
                             if ctx.expanded {
                                 match ctx.active_tab {
+                                    ActiveTab::Media => {
+                                        if ctx.media_sub_tab != 1 {
+                                            ctx.media_sub_tab = 1;
+                                            ctx.media_sub_vel += 5.2;
+                                            needs_redraw = true;
+                                        }
+                                    }
                                     ActiveTab::Notif => {
                                         if ctx.notif_scroll_idx + 3 < ctx.notif_history.len() {
                                             ctx.notif_scroll_idx += 1;
@@ -1073,9 +1144,14 @@ fn main() {
                 }
                 WindowEvent::ButtonUp(1) => {
                     urgent_redraw = true;
-                    let was_dragging = ctx.vol_osd_dragging || ctx.media_seek_dragging;
+                    let was_dragging =
+                        ctx.vol_osd_dragging || ctx.bright_osd_dragging || ctx.media_seek_dragging;
                     if ctx.vol_osd_dragging {
                         ctx.vol_osd_dragging = false;
+                        needs_redraw = true;
+                    }
+                    if ctx.bright_osd_dragging {
+                        ctx.bright_osd_dragging = false;
                         needs_redraw = true;
                     }
                     if ctx.media_seek_dragging {
@@ -1505,6 +1581,7 @@ fn main() {
                     ctx.disp_volume_pct = hw_vol as f64;
                 } else if changed {
                     if !ctx.expanded {
+                        ctx.bright_osd_remaining = 0.0;
                         if ctx.vol_osd_remaining <= 0.0 {
                             ctx.vol_osd_anim_prog = 0.0;
                             ctx.vel_w += 95.0;
@@ -1532,6 +1609,61 @@ fn main() {
             if !ctx.vol_osd_dragging {
                 ctx.vol_osd_remaining = (ctx.vol_osd_remaining - dt).max(0.0);
                 if ctx.vol_osd_remaining <= 0.0 {
+                    update_target_size(&mut ctx);
+                }
+            }
+            needs_redraw = true;
+        }
+
+        // 4b. Sync Hardware Brightness Atomics & Smooth OSD Animation
+        let recently_bright_dragged = ctx
+            .last_bright_set_at
+            .map(|t| t.elapsed() < Duration::from_millis(260))
+            .unwrap_or(false);
+        if !ctx.bright_osd_dragging && !recently_bright_dragged {
+            let (hw_bright, hw_ready) = get_live_brightness_fast();
+            if hw_ready {
+                let is_first = ctx.prev_brightness_pct.is_none();
+                let changed = ctx
+                    .prev_brightness_pct
+                    .map(|p| p.abs_diff(hw_bright) >= 1)
+                    .unwrap_or(false);
+
+                ctx.cur_brightness_pct = hw_bright;
+                ctx.prev_brightness_pct = Some(hw_bright);
+
+                if is_first {
+                    ctx.disp_brightness_pct = hw_bright as f64;
+                } else if changed {
+                    if !ctx.expanded {
+                        ctx.vol_osd_remaining = 0.0;
+                        if ctx.bright_osd_remaining <= 0.0 {
+                            ctx.bright_osd_anim_prog = 0.0;
+                            ctx.vel_w += 95.0;
+                            ctx.vel_h += 38.0;
+                        }
+                        ctx.bright_osd_remaining = 2.2;
+                        update_target_size(&mut ctx);
+                    }
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        if !ctx.bright_osd_dragging {
+            let diff = ctx.cur_brightness_pct as f64 - ctx.disp_brightness_pct;
+            if diff.abs() > 0.04 {
+                ctx.disp_brightness_pct += diff * (dt * 32.0).min(1.0);
+                needs_redraw = true;
+            } else {
+                ctx.disp_brightness_pct = ctx.cur_brightness_pct as f64;
+            }
+        }
+        if ctx.bright_osd_remaining > 0.0 {
+            ctx.bright_osd_anim_prog = (ctx.bright_osd_anim_prog + dt * 12.0).min(1.0);
+            if !ctx.bright_osd_dragging {
+                ctx.bright_osd_remaining = (ctx.bright_osd_remaining - dt).max(0.0);
+                if ctx.bright_osd_remaining <= 0.0 {
                     update_target_size(&mut ctx);
                 }
             }
@@ -1573,7 +1705,10 @@ fn main() {
                     ctx.vel_w += 95.0;
                     ctx.vel_h += 38.0;
                     ctx.active_notif_toast = Some(toast);
-                    if !ctx.expanded && ctx.vol_osd_remaining <= 0.0 {
+                    if !ctx.expanded
+                        && ctx.vol_osd_remaining <= 0.0
+                        && ctx.bright_osd_remaining <= 0.0
+                    {
                         update_target_size(&mut ctx);
                     }
                     win.raise();
@@ -1664,7 +1799,11 @@ fn main() {
             let ideal_w = (text_w + 150.0).clamp(280.0, max_lw);
             if (ctx.dynamic_compact_w - ideal_w).abs() > 6.0 {
                 ctx.dynamic_compact_w = ideal_w;
-                if !ctx.expanded && ctx.vol_osd_remaining <= 0.0 && ctx.notif_toast_remaining <= 0.0 {
+                if !ctx.expanded
+                    && ctx.vol_osd_remaining <= 0.0
+                    && ctx.bright_osd_remaining <= 0.0
+                    && ctx.notif_toast_remaining <= 0.0
+                {
                     update_target_size(&mut ctx);
                 }
             }
@@ -1686,7 +1825,8 @@ fn main() {
             let compact_breathing = !ctx.expanded && (ctx.cur_h - COMPACT_H).abs() < 2.0;
             let growing_w = ctx.target_w > ctx.cur_w + 1.0;
 
-            let (omega_w, zeta_w, omega_h, zeta_h) = if !ctx.expanded && ctx.vol_osd_remaining > 0.0
+            let (omega_w, zeta_w, omega_h, zeta_h) = if !ctx.expanded
+                && (ctx.vol_osd_remaining > 0.0 || ctx.bright_osd_remaining > 0.0)
             {
                 (29.5, 0.90, 31.0, 0.92)
             } else if compact_breathing {
@@ -1778,6 +1918,26 @@ fn main() {
             needs_redraw = true;
         }
 
+        // Elastic bounce-spring physics for Media Player <-> Lyrics sub-tab
+        let sub_target = ctx.media_sub_tab as f64;
+        if (sub_target - ctx.media_sub_pos).abs() > 0.002 || ctx.media_sub_vel.abs() > 0.01 {
+            let omega = 22.0;
+            let zeta = 0.56; // lively elastic bounce overshoot & settle
+            let sub_dt = dt * 0.5;
+            for _ in 0..2 {
+                let acc = (omega * omega) * (sub_target - ctx.media_sub_pos)
+                    - (2.0 * zeta * omega) * ctx.media_sub_vel;
+                ctx.media_sub_vel += acc * sub_dt;
+                ctx.media_sub_pos = (ctx.media_sub_pos + ctx.media_sub_vel * sub_dt).clamp(-0.22, 1.22);
+            }
+            animating_spring = true;
+            needs_redraw = true;
+        } else if (sub_target - ctx.media_sub_pos).abs() > 0.0001 || ctx.media_sub_vel.abs() > 0.0 {
+            ctx.media_sub_pos = sub_target;
+            ctx.media_sub_vel = 0.0;
+            needs_redraw = true;
+        }
+
         // Smooth Material 3 Expressive dynamic color transition + play button morph + wavy seekbar amplitude
         let target_seed = ctx.target_seed_rgb();
         let color_rate = (dt as f32 * 5.5).min(1.0);
@@ -1819,6 +1979,23 @@ fn main() {
             needs_redraw = true;
         }
 
+        // Smooth ambient blurred drop-shadow when the island is expanded (respects setting)
+        let target_shadow = if ctx.app_state.hover_shadow_enabled && ctx.expanded {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let sh_diff = target_shadow - ctx.hover_shadow;
+        if sh_diff.abs() > 0.004 {
+            let rate = if ctx.expanded { 11.0 } else { 13.0 };
+            ctx.hover_shadow += sh_diff * (dt as f32 * rate).min(1.0);
+            animating_spring = true;
+            needs_redraw = true;
+        } else if sh_diff.abs() > 0.0001 {
+            ctx.hover_shadow = target_shadow;
+            needs_redraw = true;
+        }
+
         let iw = ctx.cur_w.round() as i32 + 8;
         let ih = ctx.cur_h.round() as i32 + 6;
         let input_thresh = if animating_spring { 24 } else { 2 };
@@ -1833,11 +2010,13 @@ fn main() {
         // 8. Drift-Free Adaptive Frame-Paced Render & Blit
         let interactive_anim = animating_spring
             || ctx.vol_osd_remaining > 0.0
+            || ctx.bright_osd_remaining > 0.0
             || ctx.notif_toast_remaining > 0.0
             || ctx.lyric_anim_prog < 1.0
             || ctx.media_lyric_anim_prog < 1.0
             || ctx.media_seek_dragging
-            || ctx.vol_osd_dragging;
+            || ctx.vol_osd_dragging
+            || ctx.bright_osd_dragging;
 
         let active_anim = interactive_anim
             || is_playing

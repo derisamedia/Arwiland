@@ -14,7 +14,7 @@ use crate::state::{
 use crate::sysinfo::{CpuTracker, SystemMetrics};
 
 pub const CANVAS_WIDTH: i32 = 880;
-pub const CANVAS_HEIGHT: i32 = 402;
+pub const CANVAS_HEIGHT: i32 = 420;
 
 pub const COMPACT_H: f64 = 38.0;
 pub const VOL_OSD_W: f64 = 370.0;
@@ -174,6 +174,11 @@ pub struct RuntimeContext {
     pub page_slide_vel: f64,
     pub page_slide_fade: f64,
 
+    // Media / Home sub-tab (0 = Player, 1 = Lyrics) with smooth horizontal slide spring
+    pub media_sub_tab: u8,
+    pub media_sub_pos: f64,
+    pub media_sub_vel: f64,
+
     // Pomodoro & Alarm
     pub pomo_running: bool,
     pub pomo_break_mode: bool,
@@ -245,6 +250,15 @@ pub struct RuntimeContext {
     pub cur_volume_muted: bool,
     pub last_vol_set_at: Option<Instant>,
 
+    // Brightness OSD
+    pub prev_brightness_pct: Option<u32>,
+    pub bright_osd_remaining: f64,
+    pub bright_osd_anim_prog: f64,
+    pub bright_osd_dragging: bool,
+    pub disp_brightness_pct: f64,
+    pub cur_brightness_pct: u32,
+    pub last_bright_set_at: Option<Instant>,
+
     // Interactive Text Input & List Scroll
     pub focused_input: Option<InputField>,
     pub todo_draft: String,
@@ -257,6 +271,7 @@ pub struct RuntimeContext {
 
     pub hover_x: f32,
     pub hover_y: f32,
+    pub hover_shadow: f32,
 }
 
 impl RuntimeContext {
@@ -305,6 +320,9 @@ impl RuntimeContext {
             page_slide_x: 0.0,
             page_slide_vel: 0.0,
             page_slide_fade: 1.0,
+            media_sub_tab: 0,
+            media_sub_pos: 0.0,
+            media_sub_vel: 0.0,
             pomo_running: false,
             pomo_break_mode: false,
             pomo_remaining_secs: focus_secs,
@@ -363,6 +381,13 @@ impl RuntimeContext {
             cur_volume_pct: 75,
             cur_volume_muted: false,
             last_vol_set_at: None,
+            prev_brightness_pct: None,
+            bright_osd_remaining: 0.0,
+            bright_osd_anim_prog: 1.0,
+            bright_osd_dragging: false,
+            disp_brightness_pct: 80.0,
+            cur_brightness_pct: 80,
+            last_bright_set_at: None,
             focused_input: None,
             todo_draft: String::new(),
             prayer_search_draft: String::new(),
@@ -373,6 +398,7 @@ impl RuntimeContext {
             shelf_scroll_idx: 0,
             hover_x: -1.0,
             hover_y: -1.0,
+            hover_shadow: 0.0,
         }
     }
 
@@ -434,41 +460,44 @@ impl RuntimeContext {
     }
 
     pub fn compute_tab_expanded_h(&self) -> f64 {
+        // All themes replace the compact top bar with the centered top header when expanded.
         match self.active_tab {
             ActiveTab::Media => {
-                if self.cur_lyric.is_empty() {
-                    220.0
+                if self.app_state.resolved_theme() == crate::state::UiTheme::Classic {
+                    198.0
+                } else if self.cur_lyric.is_empty() {
+                    188.0
                 } else {
-                    298.0
+                    266.0
                 }
             }
             ActiveTab::Notif => {
                 let n = self.notif_history.len();
                 if n == 0 {
-                    198.0
+                    164.0
                 } else {
-                    (146.0 + n.min(3) as f64 * 48.0).clamp(198.0, 298.0)
+                    (112.0 + n.min(3) as f64 * 48.0).clamp(164.0, 260.0)
                 }
             }
-            ActiveTab::Focus => 232.0,
+            ActiveTab::Focus => 196.0,
             ActiveTab::Todo => {
                 let n = self.app_state.todos.len();
                 if n == 0 {
-                    196.0
+                    162.0
                 } else {
-                    (148.0 + n.min(4) as f64 * 34.0).clamp(196.0, 296.0)
+                    (114.0 + n.min(4) as f64 * 34.0).clamp(162.0, 260.0)
                 }
             }
             ActiveTab::Shelf => {
                 let n = self.app_state.shelf_files.len();
                 if n == 0 {
-                    196.0
+                    162.0
                 } else {
-                    (148.0 + n.min(4) as f64 * 34.0).clamp(196.0, 296.0)
+                    (114.0 + n.min(4) as f64 * 34.0).clamp(162.0, 260.0)
                 }
             }
-            ActiveTab::Prayer => 248.0,
-            ActiveTab::Settings => 392.0,
+            ActiveTab::Prayer => 214.0,
+            ActiveTab::Settings => 384.0,
         }
     }
 }
