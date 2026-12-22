@@ -11,6 +11,12 @@
 
 ## Preview
 
+### Video Demo
+
+[![Watch Arwiland Video Demo](preview/1.png)](preview/previewvideo.mp4)
+
+*[Watch / download the demo video (`preview/previewvideo.mp4`)](preview/previewvideo.mp4)*
+
 ### Media Player & Compact Mode
 
 ![Arwiland Desktop Overview](preview/1.png)
