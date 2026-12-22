@@ -140,7 +140,7 @@ pub struct Win32OverlayWindow {
     last_mon_rect: (i32, i32, i32, i32),
     is_bottom: bool,
     y_offset: i32,
-    prev_blit_h: u16,
+    prev_dirty_rect: (u16, u16, u16, u16),
     full_present_needed: bool,
     refresh_hz: u32,
 }
@@ -240,7 +240,13 @@ unsafe extern "system" fn wndproc(
                     let _ = TrackMouseEvent(&mut tme);
                     st.events.borrow_mut().push(WindowEvent::PointerEnter(x, y));
                 }
-                st.events.borrow_mut().push(WindowEvent::PointerMove(x, y));
+                let mut evs = st.events.borrow_mut();
+                if let Some(WindowEvent::PointerMove(px, py)) = evs.last_mut() {
+                    *px = x;
+                    *py = y;
+                } else {
+                    evs.push(WindowEvent::PointerMove(x, y));
+                }
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
@@ -439,7 +445,7 @@ impl Win32OverlayWindow {
                 last_mon_rect: (mon_x, mon_y, mon_w, mon_h),
                 is_bottom,
                 y_offset: y_off,
-                prev_blit_h: height,
+                prev_dirty_rect: (0, 0, width, height),
                 full_present_needed: true,
                 refresh_hz,
             })
@@ -483,7 +489,7 @@ impl Win32OverlayWindow {
         let y_off = y_offset.clamp(0, 64);
         self.is_bottom = is_bottom;
         self.y_offset = y_off;
-        self.prev_blit_h = self.height;
+        self.prev_dirty_rect = (0, 0, self.width, self.height);
         self.full_present_needed = true;
         let (mon_x, mon_y, mon_w, mon_h) = primary_monitor_rect();
         self.last_mon_rect = (mon_x, mon_y, mon_w, mon_h);
@@ -538,31 +544,52 @@ impl Win32OverlayWindow {
         }
     }
 
-    /// Copies premultiplied RGBA -> premultiplied BGRA only for dirty rows and uploads via UpdateLayeredWindowIndirect.
-    /// Returns `true` if DWM/Win32 accepted the layered surface update.
-    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) -> bool {
+    /// Copies premultiplied RGBA -> premultiplied BGRA only within the tight dirty rectangle
+    /// (union of previous and current active island bounds) and uploads via UpdateLayeredWindowIndirect.
+    /// Passes NULL `pptDst` with tight `prcDirty` on partial updates so DWM avoids full-surface uploads.
+    pub fn present_rect(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        dirty_rect: (u16, u16, u16, u16),
+    ) -> bool {
         let src = pixmap.data();
-        let row_bytes = (self.width as usize) * 4;
-        let total = row_bytes * (self.height as usize);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row_bytes = w * 4;
+        let total = row_bytes * h;
         if src.len() < total || self.dib_bits.is_null() {
             return false;
         }
 
-        let clamped_active = active_h.min(self.height).max(1);
-        let blit_h = if self.full_present_needed {
-            self.height
-        } else {
-            clamped_active.max(self.prev_blit_h).min(self.height)
-        };
-        self.prev_blit_h = clamped_active;
+        let cur = (
+            dirty_rect.0.min(self.width),
+            dirty_rect.1.min(self.height),
+            dirty_rect.2.min(self.width),
+            dirty_rect.3.min(self.height),
+        );
+        let cur_valid = cur.2 > cur.0 && cur.3 > cur.1;
+        let prev = self.prev_dirty_rect;
+        let prev_valid = prev.2 > prev.0 && prev.3 > prev.1;
 
-        let (y_start, y_end) = if self.is_bottom {
-            (self.height.saturating_sub(blit_h), self.height)
+        let (x_start, y_start, x_end, y_end) = if self.full_present_needed || (!cur_valid && !prev_valid) {
+            (0u16, 0u16, self.width, self.height)
+        } else if cur_valid && prev_valid {
+            (
+                cur.0.min(prev.0),
+                cur.1.min(prev.1),
+                cur.2.max(prev.2),
+                cur.3.max(prev.3),
+            )
+        } else if cur_valid {
+            cur
         } else {
-            (0, blit_h)
+            prev
         };
-        let byte_start = y_start as usize * row_bytes;
-        let byte_end = y_end as usize * row_bytes;
+        self.prev_dirty_rect = if cur_valid {
+            cur
+        } else {
+            (0, 0, self.width, self.height)
+        };
 
         unsafe {
             if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
@@ -570,15 +597,18 @@ impl Win32OverlayWindow {
             }
 
             let dst = std::slice::from_raw_parts_mut(self.dib_bits, total);
-            for (s, d) in src[byte_start..byte_end]
-                .chunks_exact(4)
-                .zip(dst[byte_start..byte_end].chunks_exact_mut(4))
-            {
-                let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
-                let bgra = (px & 0xFF00_FF00)
-                    | ((px & 0x00FF_0000) >> 16)
-                    | ((px & 0x0000_00FF) << 16);
-                d.copy_from_slice(&bgra.to_ne_bytes());
+            let col_start_b = x_start as usize * 4;
+            let col_end_b = x_end as usize * 4;
+            for row in y_start as usize..y_end as usize {
+                let row_off = row * row_bytes;
+                let s_slice = &src[row_off + col_start_b..row_off + col_end_b];
+                let d_slice = &mut dst[row_off + col_start_b..row_off + col_end_b];
+                for (s, d) in s_slice.chunks_exact(4).zip(d_slice.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
             }
 
             let pt_dst = POINT {
@@ -597,26 +627,23 @@ impl Win32OverlayWindow {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let dirty = RECT {
-                left: 0,
+                left: x_start as i32,
                 top: y_start as i32,
-                right: self.width as i32,
+                right: x_end as i32,
                 bottom: y_end as i32,
             };
+            let full = self.full_present_needed;
             let info = UPDATELAYEREDWINDOWINFO {
                 cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
                 hdcDst: HDC::default(),
-                pptDst: &pt_dst,
+                pptDst: if full { &pt_dst } else { ptr::null() },
                 psize: &size,
                 hdcSrc: self.hdc_mem,
                 pptSrc: &pt_src,
                 crKey: COLORREF(0),
                 pblend: &blend,
                 dwFlags: ULW_ALPHA,
-                prcDirty: if self.full_present_needed {
-                    ptr::null()
-                } else {
-                    &dirty
-                },
+                prcDirty: if full { ptr::null() } else { &dirty },
             };
             let ok = if UpdateLayeredWindowIndirect(self.hwnd, &info).as_bool() {
                 true
@@ -641,6 +668,17 @@ impl Win32OverlayWindow {
             }
             ok
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn present(&mut self, pixmap: &mut tiny_skia::Pixmap, active_h: u16) -> bool {
+        let clamped_active = active_h.min(self.height).max(1);
+        let (y0, y1) = if self.is_bottom {
+            (self.height.saturating_sub(clamped_active), self.height)
+        } else {
+            (0, clamped_active)
+        };
+        self.present_rect(pixmap, (0, y0, self.width, y1))
     }
 
     pub fn wait_events_us(&self, timeout_us: u64) {

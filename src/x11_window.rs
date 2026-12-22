@@ -605,6 +605,19 @@ impl X11OverlayWindow {
         true
     }
 
+    pub fn present_rect(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        dirty_rect: (u16, u16, u16, u16),
+    ) -> bool {
+        let active_h = if self.is_bottom {
+            self.height.saturating_sub(dirty_rect.1).max(1)
+        } else {
+            dirty_rect.3.max(1)
+        };
+        self.present(pixmap, active_h)
+    }
+
     pub fn refresh_rate_hz(&self) -> u32 {
         self.refresh_hz
     }
