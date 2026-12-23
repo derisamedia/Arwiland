@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::album_art::AlbumArt;
+use crate::idle_eyes::IdleEyesState;
 use crate::lyrics::LyricWord;
 use crate::mpris::{query_media_status, MediaStatus};
 use crate::notifications::IslandNotification;
@@ -17,6 +18,8 @@ pub const CANVAS_WIDTH: i32 = 880;
 pub const CANVAS_HEIGHT: i32 = 420;
 
 pub const COMPACT_H: f64 = 38.0;
+pub const IDLE_EYES_COMPACT_W: f64 = 184.0;
+pub const IDLE_EYES_DELAY_SECS: f64 = 5.0;
 pub const VOL_OSD_W: f64 = 370.0;
 pub const VOL_OSD_H: f64 = 52.0;
 pub const NOTIF_TOAST_H: f64 = 74.0;
@@ -272,6 +275,11 @@ pub struct RuntimeContext {
     pub hover_x: f32,
     pub hover_y: f32,
     pub hover_shadow: f32,
+
+    // Cute animated eyes when idle (no active media, timer, alarm, OSD, or toast)
+    pub idle_eyes: IdleEyesState,
+    pub idle_inactivity_secs: f64,
+    pub idle_eyes_blend: f32,
 }
 
 impl RuntimeContext {
@@ -399,7 +407,41 @@ impl RuntimeContext {
             hover_x: -1.0,
             hover_y: -1.0,
             hover_shadow: 0.0,
+            idle_eyes: IdleEyesState::default(),
+            idle_inactivity_secs: 0.0,
+            idle_eyes_blend: 0.0,
         }
+    }
+
+    /// True when no activity (media, pomodoro, alarm, OSD, toast, or expanded panel) is running.
+    pub fn is_completely_idle(&self) -> bool {
+        let is_playing = self.cached_media.has_player && self.cached_media.playing;
+        let has_vol_osd = self.vol_osd_remaining > 0.0;
+        let has_bright_osd = self.bright_osd_remaining > 0.0;
+        let has_toast = self.active_notif_toast.is_some() && self.notif_toast_remaining > 0.0;
+        !self.expanded
+            && !is_playing
+            && !self.pomo_running
+            && !self.alarm_ringing
+            && !has_vol_osd
+            && !has_bright_osd
+            && !has_toast
+    }
+
+    /// True when the island has stayed idle long enough (`IDLE_EYES_DELAY_SECS`) to show cute eyes.
+    pub fn is_idle_eyes_active(&self) -> bool {
+        self.app_state.idle_eyes_enabled
+            && self.is_completely_idle()
+            && self.idle_inactivity_secs >= IDLE_EYES_DELAY_SECS
+    }
+
+    /// True when compact bar width should use the compact cute-eyes pill width.
+    pub fn should_use_idle_eyes_width(&self) -> bool {
+        self.app_state.idle_eyes_enabled
+            && self.idle_inactivity_secs >= IDLE_EYES_DELAY_SECS
+            && !(self.cached_media.has_player && self.cached_media.playing)
+            && !self.pomo_running
+            && !self.alarm_ringing
     }
 
     pub fn active_m3_palette(&self) -> M3Palette {

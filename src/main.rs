@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod album_art;
+mod idle_eyes;
 mod lyrics;
 mod mpris;
 mod notifications;
@@ -35,7 +36,8 @@ use prayer::{
 };
 use runtime::{
     spawn_background_monitor, wake_background_monitor, ActiveTab, InputField, RuntimeContext,
-    CANVAS_HEIGHT, CANVAS_WIDTH, COMPACT_H, EXPANDED_W, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
+    CANVAS_HEIGHT, CANVAS_WIDTH, COMPACT_H, EXPANDED_W, IDLE_EYES_COMPACT_W,
+    IDLE_EYES_DELAY_SECS, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
 };
 use state::{
     display_media_title, format_compact_idle_summary, format_file_size, is_english,
@@ -91,6 +93,90 @@ fn play_alert_sound() {
                 }
             }
         });
+    }
+}
+
+fn compute_input_region_size(ctx: &RuntimeContext) -> (i32, i32) {
+    let style = ctx.app_state.island_style.as_str();
+    let ear_trim = if style == "notch" { 24.0 } else { 0.0 };
+    let w = (ctx.cur_w - ear_trim).round().max(16.0) as i32;
+    let h = ctx.cur_h.round().max(16.0) as i32;
+    (w, h)
+}
+
+/// Exact hit-test against the visible island silhouette (excluding transparent canvas margin,
+/// drop shadow, notch concave ear cutouts, and rounded corner transparency).
+fn is_point_on_island(ctx: &RuntimeContext, px: f32, py: f32) -> bool {
+    let cw = CANVAS_WIDTH as f32;
+    let ch = CANVAS_HEIGHT as f32;
+    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
+    let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
+    let x0 = (cw - w) * 0.5;
+    let is_bottom = ctx.app_state.island_position == "bottom";
+    let y0 = if is_bottom { ch - h } else { 0.0 };
+
+    if py < y0 || py > y0 + h {
+        return false;
+    }
+
+    let style = ctx.app_state.island_style.as_str();
+    if style == "notch" {
+        let ear_r = if ctx.app_state.resolved_theme() == state::UiTheme::Classic {
+            let exp_h = ctx.expanded_target_h.max(160.0) as f32;
+            let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
+            11.5 + raw_prog * 5.5
+        } else {
+            14.0
+        };
+        let left = x0 + ear_r;
+        let right = x0 + w - ear_r;
+        if px < left || px > right {
+            return false;
+        }
+        let corner_r = if ctx.expanded { 22.0f32 } else { 15.0f32 }
+            .min((right - left) * 0.45)
+            .min(h * 0.5);
+        let free_dy = if is_bottom { py - y0 } else { (y0 + h) - py };
+        if free_dy < corner_r {
+            let dx = if px < left + corner_r {
+                (left + corner_r) - px
+            } else if px > right - corner_r {
+                px - (right - corner_r)
+            } else {
+                0.0
+            };
+            if dx > 0.0 {
+                let dy = corner_r - free_dy;
+                if dx * dx + dy * dy > corner_r * corner_r {
+                    return false;
+                }
+            }
+        }
+        true
+    } else {
+        if px < x0 || px > x0 + w || py < y0 + 1.0 || py > y0 + h - 1.0 {
+            return false;
+        }
+        let r = if style == "dock" { 12.0f32 } else { 19.0f32 }
+            .min(w * 0.5)
+            .min((h - 2.0) * 0.5);
+        let top = y0 + 1.0;
+        let bot = y0 + h - 1.0;
+        let dx = if px < x0 + r {
+            (x0 + r) - px
+        } else if px > x0 + w - r {
+            px - (x0 + w - r)
+        } else {
+            0.0
+        };
+        let dy = if py < top + r {
+            (top + r) - py
+        } else if py > bot - r {
+            py - (bot - r)
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy <= r * r
     }
 }
 
@@ -318,12 +404,17 @@ fn main() {
     let mut sample_notif_idx: usize = 0;
     let mut needs_redraw = true;
     let mut last_hover_action: Option<UiAction> = None;
+    let mut was_idle_eyes = ctx.is_idle_eyes_active();
 
-    win.set_input_region(ctx.cur_w.round() as i32 + 8, ctx.cur_h.round() as i32 + 6);
+    let (init_iw, init_ih) = compute_input_region_size(&ctx);
+    ctx.last_input_w = init_iw;
+    ctx.last_input_h = init_ih;
+    win.set_input_region(init_iw, init_ih);
 
     while RUNNING.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f64().min(0.033);
+        let raw_dt = now.duration_since(last_tick).as_secs_f64().min(0.35);
+        let dt = raw_dt.min(0.033);
         last_tick = now;
         let mut urgent_redraw = false;
 
@@ -359,8 +450,7 @@ fn main() {
                     win.sync_monitor_and_raise();
                 }
                 monitor_hz = win.refresh_rate_hz().clamp(60, 144);
-                let iw = ctx.cur_w.round() as i32 + 8;
-                let ih = ctx.cur_h.round() as i32 + 6;
+                let (iw, ih) = compute_input_region_size(&ctx);
                 ctx.last_input_w = iw;
                 ctx.last_input_h = ih;
                 win.set_input_region(iw, ih);
@@ -428,8 +518,7 @@ fn main() {
                 WindowEvent::MonitorChanged => {
                     win.sync_monitor_and_raise();
                     monitor_hz = win.refresh_rate_hz().clamp(60, 144);
-                    let iw = ctx.cur_w.round() as i32 + 8;
-                    let ih = ctx.cur_h.round() as i32 + 6;
+                    let (iw, ih) = compute_input_region_size(&ctx);
                     ctx.last_input_w = iw;
                     ctx.last_input_h = ih;
                     win.set_input_region(iw, ih);
@@ -437,20 +526,24 @@ fn main() {
                     urgent_redraw = true;
                 }
                 WindowEvent::PointerEnter(x, y) => {
-                    ctx.is_hovered = true;
-                    ctx.hover_x = x as f32;
-                    ctx.hover_y = y as f32;
-                    leave_collapse_at = None;
-                    win.raise();
-                    if !ctx.expanded
-                        && ctx.app_state.hover_expand
-                        && ctx.vol_osd_remaining <= 0.0
-                        && ctx.bright_osd_remaining <= 0.0
-                    {
-                        hover_expand_at = Some(now);
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    if is_point_on_island(&ctx, fx, fy) {
+                        ctx.is_hovered = true;
+                        ctx.hover_x = fx;
+                        ctx.hover_y = fy;
+                        leave_collapse_at = None;
+                        win.raise();
+                        if !ctx.expanded
+                            && ctx.app_state.hover_expand
+                            && ctx.vol_osd_remaining <= 0.0
+                            && ctx.bright_osd_remaining <= 0.0
+                        {
+                            hover_expand_at = Some(now);
+                        }
+                        needs_redraw = true;
+                        urgent_redraw = true;
                     }
-                    needs_redraw = true;
-                    urgent_redraw = true;
                 }
                 WindowEvent::PointerLeave => {
                     ctx.is_hovered = false;
@@ -474,8 +567,46 @@ fn main() {
                 WindowEvent::PointerMove(x, y) => {
                     let fx = x as f32;
                     let fy = y as f32;
-                    ctx.hover_x = fx;
-                    ctx.hover_y = fy;
+                    let dragging =
+                        ctx.vol_osd_dragging || ctx.bright_osd_dragging || ctx.media_seek_dragging;
+                    let inside = is_point_on_island(&ctx, fx, fy);
+
+                    if inside {
+                        ctx.hover_x = fx;
+                        ctx.hover_y = fy;
+                        if !ctx.is_hovered {
+                            ctx.is_hovered = true;
+                            leave_collapse_at = None;
+                            win.raise();
+                            if !ctx.expanded
+                                && ctx.app_state.hover_expand
+                                && ctx.vol_osd_remaining <= 0.0
+                                && ctx.bright_osd_remaining <= 0.0
+                            {
+                                hover_expand_at = Some(now);
+                            }
+                            needs_redraw = true;
+                            urgent_redraw = true;
+                        }
+                    } else if !dragging && ctx.is_hovered {
+                        ctx.is_hovered = false;
+                        ctx.hover_x = -1.0;
+                        ctx.hover_y = -1.0;
+                        last_hover_action = None;
+                        hover_expand_at = None;
+                        if ctx.expanded
+                            && !ctx.app_state.pinned
+                            && ctx.app_state.auto_collapse
+                            && ctx.focused_input.is_none()
+                        {
+                            leave_collapse_at = Some(now);
+                        }
+                        needs_redraw = true;
+                        urgent_redraw = true;
+                    } else if dragging {
+                        ctx.hover_x = fx;
+                        ctx.hover_y = fy;
+                    }
 
                     if ctx.vol_osd_dragging && hitmap.vol_bar.w > 1.0 {
                         let frac = ((fx - hitmap.vol_bar.x) / hitmap.vol_bar.w).clamp(0.0, 1.0);
@@ -508,7 +639,7 @@ fn main() {
                         let frac = ((fx - hitmap.seek_bar.x) / hitmap.seek_bar.w).clamp(0.0, 1.0);
                         ctx.interp_pos_sec = frac as f64 * ctx.cached_media.length_secs as f64;
                         needs_redraw = true;
-                    } else if ctx.expanded {
+                    } else if ctx.expanded && inside {
                         // Only redraw when hovered interactive target changes (avoids pointless full-frame DWM uploads)
                         let cur_hover = hitmap.hit_test(fx, fy);
                         if cur_hover != last_hover_action {
@@ -521,6 +652,10 @@ fn main() {
                     urgent_redraw = true;
                     let fx = x as f32;
                     let fy = y as f32;
+                    let inside = is_point_on_island(&ctx, fx, fy);
+                    if !ctx.expanded && !inside {
+                        continue;
+                    }
                     ctx.hover_x = fx;
                     ctx.hover_y = fy;
                     leave_collapse_at = None;
@@ -910,8 +1045,7 @@ fn main() {
                                         ctx.app_state.save();
                                         let is_bottom = ctx.app_state.island_position == "bottom";
                                         win.set_position(is_bottom, ctx.app_state.y_offset);
-                                        let iw = ctx.cur_w.round() as i32 + 8;
-                                        let ih = ctx.cur_h.round() as i32 + 6;
+                                        let (iw, ih) = compute_input_region_size(&ctx);
                                         ctx.last_input_w = iw;
                                         ctx.last_input_h = ih;
                                         win.set_input_region(iw, ih);
@@ -939,6 +1073,14 @@ fn main() {
                                         ctx.app_state.hover_shadow_enabled =
                                             !ctx.app_state.hover_shadow_enabled;
                                         ctx.app_state.save();
+                                    }
+                                    UiAction::SettingToggleIdleEyes => {
+                                        ctx.app_state.idle_eyes_enabled =
+                                            !ctx.app_state.idle_eyes_enabled;
+                                        ctx.idle_inactivity_secs = 0.0;
+                                        ctx.idle_eyes_blend = 0.0;
+                                        ctx.app_state.save();
+                                        update_target_size(&mut ctx);
                                     }
                                     UiAction::SettingCycleLyricProvider(delta) => {
                                         ctx.app_state.lyric_provider =
@@ -1247,7 +1389,10 @@ fn main() {
 
         // Hover-to-expand & auto-collapse timers
         if let Some(ht) = hover_expand_at {
-            if ctx.is_hovered && !ctx.expanded && ht.elapsed() >= Duration::from_millis(120) {
+            if !ctx.is_hovered || !is_point_on_island(&ctx, ctx.hover_x, ctx.hover_y) {
+                hover_expand_at = None;
+                ctx.is_hovered = false;
+            } else if !ctx.expanded && ht.elapsed() >= Duration::from_millis(120) {
                 hover_expand_at = None;
                 expand_island(&mut ctx, &notif_hub);
                 needs_redraw = true;
@@ -1808,8 +1953,75 @@ fn main() {
                 }
             }
             needs_redraw = true;
+        }
+
+        // 6b. Wait a few seconds of inactivity before smoothly showing cute animated idle eyes,
+        // and continue tracking idle duration so eyes get sleepy after > 20s of inactivity.
+        let completely_idle = ctx.is_completely_idle();
+        if !ctx.app_state.idle_eyes_enabled {
+            ctx.idle_inactivity_secs = 0.0;
+            ctx.idle_eyes_blend = 0.0;
+        } else if completely_idle {
+            if ctx.is_hovered {
+                if ctx.idle_inactivity_secs < IDLE_EYES_DELAY_SECS {
+                    ctx.idle_inactivity_secs = 0.0;
+                } else {
+                    // Hovering while eyes are shown wakes them up and resets sleepy timer
+                    ctx.idle_inactivity_secs = IDLE_EYES_DELAY_SECS;
+                }
+            } else {
+                ctx.idle_inactivity_secs = (ctx.idle_inactivity_secs + raw_dt).min(3600.0);
+            }
         } else {
-            let base_w = ctx.app_state.compact_width.clamp(250, 420) as f64;
+            ctx.idle_inactivity_secs = 0.0;
+            // Keep eyes blend intact while expanding out of compact eyes so clock never flashes
+            if !ctx.expanded || ctx.cur_h > COMPACT_H + 18.0 {
+                ctx.idle_eyes_blend = 0.0;
+            }
+        }
+
+        let idle_eyes_now = ctx.is_idle_eyes_active();
+        if idle_eyes_now {
+            if !was_idle_eyes {
+                ctx.idle_eyes.trigger_welcome_blink();
+                needs_redraw = true;
+            }
+            if ctx.idle_eyes_blend < 1.0 {
+                ctx.idle_eyes_blend = (ctx.idle_eyes_blend + dt as f32 * 3.6).min(1.0);
+                needs_redraw = true;
+            }
+            let hover_norm = if ctx.is_hovered && ctx.hover_x >= 0.0 {
+                let cx = CANVAS_WIDTH as f32 * 0.5;
+                let cy = if ctx.app_state.island_position == "bottom" {
+                    CANVAS_HEIGHT as f32 - COMPACT_H as f32 * 0.5
+                } else {
+                    COMPACT_H as f32 * 0.5
+                };
+                let half_w = (ctx.cur_w as f32 * 0.45).max(40.0);
+                let nx = ((ctx.hover_x - cx) / half_w).clamp(-1.0, 1.0);
+                let ny = ((ctx.hover_y - cy) / (COMPACT_H as f32 * 0.5)).clamp(-1.0, 1.0);
+                Some((nx, ny))
+            } else {
+                None
+            };
+            let eyes_idle_secs = (ctx.idle_inactivity_secs - IDLE_EYES_DELAY_SECS).max(0.0);
+            if ctx.idle_eyes.tick(raw_dt, hover_norm, eyes_idle_secs) {
+                needs_redraw = true;
+            }
+        } else if completely_idle && ctx.idle_eyes_blend > 0.0 {
+            ctx.idle_eyes_blend = (ctx.idle_eyes_blend - dt as f32 * 4.5).max(0.0);
+            needs_redraw = true;
+        }
+        was_idle_eyes = idle_eyes_now;
+
+        if !is_playing
+            && !(ctx.cached_media.has_player && (ctx.media_seek_dragging || recently_seeked))
+        {
+            let base_w = if ctx.should_use_idle_eyes_width() {
+                IDLE_EYES_COMPACT_W
+            } else {
+                ctx.app_state.compact_width.clamp(250, 420) as f64
+            };
             if (ctx.dynamic_compact_w - base_w).abs() > 1.0 {
                 ctx.dynamic_compact_w = base_w;
                 update_target_size(&mut ctx);
@@ -1851,7 +2063,7 @@ fn main() {
                 if compact_breathing {
                     ctx.vel_w = ctx.vel_w.clamp(-650.0, 650.0);
                 }
-                ctx.cur_w = (ctx.cur_w + ctx.vel_w * sub_dt).clamp(180.0, CANVAS_WIDTH as f64 - 4.0);
+                ctx.cur_w = (ctx.cur_w + ctx.vel_w * sub_dt).clamp(160.0, CANVAS_WIDTH as f64 - 4.0);
 
                 let acc_h =
                     (omega_h * omega_h) * (ctx.target_h - ctx.cur_h) - (2.0 * zeta_h * omega_h) * ctx.vel_h;
@@ -1996,9 +2208,8 @@ fn main() {
             needs_redraw = true;
         }
 
-        let iw = ctx.cur_w.round() as i32 + 8;
-        let ih = ctx.cur_h.round() as i32 + 6;
-        let input_thresh = if animating_spring { 24 } else { 2 };
+        let (iw, ih) = compute_input_region_size(&ctx);
+        let input_thresh = if animating_spring { 16 } else { 1 };
         if (ctx.last_input_w - iw).abs() >= input_thresh
             || (ctx.last_input_h - ih).abs() >= input_thresh
         {
@@ -2008,7 +2219,11 @@ fn main() {
         }
 
         // 8. Drift-Free Adaptive Frame-Paced Render & Blit
+        let eyes_morphing = (idle_eyes_now && ctx.idle_eyes_blend < 1.0)
+            || (!idle_eyes_now && completely_idle && ctx.idle_eyes_blend > 0.0);
+
         let interactive_anim = animating_spring
+            || eyes_morphing
             || ctx.vol_osd_remaining > 0.0
             || ctx.bright_osd_remaining > 0.0
             || ctx.notif_toast_remaining > 0.0
@@ -2018,14 +2233,17 @@ fn main() {
             || ctx.vol_osd_dragging
             || ctx.bright_osd_dragging;
 
+        let eyes_anim = idle_eyes_now && ctx.idle_eyes.is_actively_animating();
+
         let active_anim = interactive_anim
             || is_playing
+            || eyes_anim
             || hover_expand_at.is_some()
             || leave_collapse_at.is_some()
             || ctx.focused_input.is_some();
 
         // Full native refresh rate (60-144Hz) for springs/slides/transitions;
-        // gentle pacing for ambient background playback so Windows DWM isn't hammered unnecessarily.
+        // gentle pacing for ambient background playback & cute idle eyes so CPU/DWM stays ultra-light.
         let target_fps = if interactive_anim {
             monitor_hz.clamp(60, 144)
         } else if is_playing {
@@ -2034,6 +2252,8 @@ fn main() {
             } else {
                 monitor_hz.clamp(60, 60)
             }
+        } else if eyes_anim {
+            45
         } else {
             monitor_hz.clamp(60, 144)
         };
@@ -2086,9 +2306,65 @@ fn main() {
                 // Previous frame slightly exceeded budget; yield briefly instead of stalling 8ms
                 500
             }
+        } else if idle_eyes_now {
+            ctx.idle_eyes.next_idle_wait_us()
+        } else if ctx.app_state.idle_eyes_enabled && completely_idle && !ctx.is_hovered {
+            let rem_us = ((IDLE_EYES_DELAY_SECS - ctx.idle_inactivity_secs).max(0.02) * 1_000_000.0)
+                as u64;
+            rem_us.min(250_000)
         } else {
             250_000
         };
         win.wait_events_us(wait_us);
+    }
+}
+
+#[cfg(test)]
+mod hover_hit_tests {
+    use super::*;
+
+    fn make_compact_ctx(style: &str, width: f64, is_bottom: bool) -> RuntimeContext {
+        let mut st = state::AppState::default();
+        st.island_style = style.to_string();
+        st.island_position = if is_bottom { "bottom" } else { "top" }.to_string();
+        let reg = INDONESIAN_CITIES[0].to_region();
+        let prayer = calculate_prayer_schedule_for_region(&reg);
+        let mut ctx = RuntimeContext::new(st, prayer, vec![reg]);
+        ctx.expanded = false;
+        ctx.cur_w = width;
+        ctx.cur_h = COMPACT_H;
+        ctx
+    }
+
+    #[test]
+    fn compact_notch_rejects_outside_and_padding_points() {
+        let ctx = make_compact_ctx("notch", IDLE_EYES_COMPACT_W, false);
+        let cx = CANVAS_WIDTH as f32 * 0.5; // 440.0
+        // Center of notch -> inside
+        assert!(is_point_on_island(&ctx, cx, 19.0));
+        // Just below the 38px notch (previously triggered due to +6/+6 double padding!) -> outside
+        assert!(!is_point_on_island(&ctx, cx, 39.5));
+        assert!(!is_point_on_island(&ctx, cx, 44.0));
+        // In the empty transparent space beside the notch ears -> outside
+        let half_w = IDLE_EYES_COMPACT_W as f32 * 0.5; // 92.0
+        assert!(!is_point_on_island(&ctx, cx - half_w + 4.0, 20.0));
+        assert!(!is_point_on_island(&ctx, cx + half_w - 4.0, 20.0));
+        // Far outside in the 880x420 canvas -> outside
+        assert!(!is_point_on_island(&ctx, 100.0, 100.0));
+        // Input region must have zero height bloat
+        let (iw, ih) = compute_input_region_size(&ctx);
+        assert_eq!(ih, COMPACT_H as i32);
+        assert!(iw < IDLE_EYES_COMPACT_W as i32);
+    }
+
+    #[test]
+    fn compact_pill_rejects_rounded_corners_and_outside() {
+        let ctx = make_compact_ctx("pill", 280.0, false);
+        let cx = CANVAS_WIDTH as f32 * 0.5;
+        let x0 = cx - 140.0;
+        assert!(is_point_on_island(&ctx, cx, 19.0));
+        // Very corner of bounding box is transparent outside the pill arc -> outside
+        assert!(!is_point_on_island(&ctx, x0 + 1.0, 2.0));
+        assert!(!is_point_on_island(&ctx, cx, 40.0));
     }
 }

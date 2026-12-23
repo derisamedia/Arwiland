@@ -442,7 +442,7 @@ pub(crate) fn render_island_classic(
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
-    let w = (ctx.cur_w as f32).clamp(200.0, cw - 4.0);
+    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
     let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
     let x0 = (cw - w) * 0.5;
     let is_bottom = ctx.app_state.island_position == "bottom";
@@ -635,6 +635,36 @@ fn draw_compact_top_bar(
     let acc = resolve_atoll_accent(ctx);
     let (ar, ag, ab) = (acc.0 as f64 / 255.0, acc.1 as f64 / 255.0, acc.2 as f64 / 255.0);
 
+    let has_expanded_toast =
+        ctx.expanded && ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0;
+
+    let mut op = op;
+    let eyes_allowed =
+        !has_expanded_toast && ctx.app_state.idle_eyes_enabled && !is_playing && !ctx.pomo_running && !ctx.alarm_ringing;
+    if eyes_allowed && ctx.idle_eyes_blend > 0.01 {
+        let blend = ctx.idle_eyes_blend.clamp(0.0, 1.0);
+        let eyes_op = op * ((blend - 0.22) / 0.78).clamp(0.0, 1.0);
+        if eyes_op > 0.01 {
+            crate::idle_eyes::draw_idle_eyes(
+                pixmap,
+                &ctx.idle_eyes,
+                inner_left,
+                inner_right,
+                center_y,
+                acc,
+                true,
+                ctx.unread_notif_count,
+                eyes_op,
+            );
+        }
+        let info_op = op * (1.0 - blend * 1.9).clamp(0.0, 1.0);
+        if info_op <= 0.01 {
+            let _ = (pal, ar, ag, ab);
+            return;
+        }
+        op = info_op;
+    }
+
     let mut left_cursor = inner_left;
     let mut right_limit = inner_right;
 
@@ -731,9 +761,6 @@ fn draw_compact_top_bar(
     } else {
         left_cursor += 3.0;
     }
-
-    let has_expanded_toast =
-        ctx.expanded && ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0;
 
     // RIGHT WING: Atoll's signature 4-bar album-colored audio visualizer on the trailing edge
     if is_playing && !has_expanded_toast {
@@ -3207,7 +3234,7 @@ fn draw_page_settings(
     let en = is_english(&ctx.app_state.language);
     let cur_theme = ctx.app_state.resolved_theme();
 
-    fonts.draw_text_centered_y(
+    let title_w = fonts.draw_text_centered_y(
         pixmap,
         px + 2.0,
         py + 7.0,
@@ -3215,6 +3242,21 @@ fn draw_page_settings(
         10.4,
         true,
         alpha_scale((acc.0, acc.1, acc.2, 248), op),
+        None,
+    );
+    let ver_txt = if en {
+        concat!("v", env!("CARGO_PKG_VERSION"), " • 2027 Edition")
+    } else {
+        concat!("v", env!("CARGO_PKG_VERSION"), " • Edisi 2027")
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + 2.0 + title_w + 8.0,
+        py + 7.0,
+        ver_txt,
+        10.0,
+        false,
+        alpha_scale(ATOLL_TEXT_SECONDARY, op * 0.85),
         None,
     );
     let m = &ctx.cached_metrics;
@@ -3475,31 +3517,39 @@ fn draw_page_settings(
         rry += row_stride;
     }
 
-    // Bottom 2-column switch row: Run on Startup (left) | Hover Shadow (right)
+    // Bottom 3-column switch row: Startup | Shadow | Idle Eyes
     let start_y = ry.max(rry) + 2.0;
     let start_h = 30.0;
+    let tri_gap = 8.0;
+    let tri_w = (pw - tri_gap * 2.0) / 3.0;
     let bottom_switches = [
         (
             px,
-            if en { "Run on Startup" } else { "Mulai saat Login" },
+            if en { "Startup" } else { "Autostart" },
             st.run_on_startup,
             UiAction::ToggleStartup,
         ),
         (
-            rx,
-            if en { "Expand Shadow" } else { "Bayangan Expand" },
+            px + tri_w + tri_gap,
+            if en { "Shadow" } else { "Bayangan" },
             st.hover_shadow_enabled,
             UiAction::SettingToggleHoverShadow,
         ),
+        (
+            px + (tri_w + tri_gap) * 2.0,
+            if en { "Idle Eyes" } else { "Mata Idle" },
+            st.idle_eyes_enabled,
+            UiAction::SettingToggleIdleEyes,
+        ),
     ];
     for (bx, label, is_on, act) in bottom_switches {
-        let row_r = HitRect::new(bx, start_y, col_w, start_h);
+        let row_r = HitRect::new(bx, start_y, tri_w, start_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
         draw_atoll_card(
             pixmap,
             bx,
             start_y,
-            col_w,
+            tri_w,
             start_h,
             10.5,
             if hov { ATOLL_SURFACE_HOVER } else { ATOLL_SURFACE },
@@ -3511,14 +3561,14 @@ fn draw_page_settings(
             bx + 11.0,
             start_y + start_h * 0.5,
             label,
-            11.3,
+            11.1,
             false,
             alpha_scale(ATOLL_TEXT_PRIMARY, op),
             None,
         );
         draw_macos_switch(
             pixmap,
-            bx + col_w - 40.0,
+            bx + tri_w - 39.0,
             start_y + start_h * 0.5,
             is_on,
             hov,

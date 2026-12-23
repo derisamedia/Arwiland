@@ -1,4 +1,4 @@
-name: Build & Release Arwiland (Pure Rust - Linux & Windows)
+name: Build & Release Arwiland (Linux & Windows)
 
 on:
   push:
@@ -13,10 +13,10 @@ permissions:
 
 jobs:
   # ===========================================================================
-  # 1. LINUX NATIVE BUILD (Pure Rust, Zero GTK4 -> .deb, .rpm, .tar.gz)
+  # 1. LINUX NATIVE BUILD (.deb, .rpm, .tar.gz)
   # ===========================================================================
   build-linux:
-    name: Build Linux (Pure Rust - .deb / .rpm / Portable)
+    name: Build Linux (.deb / .rpm / Portable)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,10 +29,10 @@ jobs:
       - name: Install Rust Stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Pure-Rust Linux Release Binary
+      - name: Build Linux Release Binary
         run: cargo build --release
 
-      - name: Verify Zero GTK4 Dependencies
+      - name: Inspect Linux Binary Dependencies
         run: |
           ls -lh target/release/arwiland
           ldd target/release/arwiland
@@ -64,7 +64,7 @@ jobs:
           Version=1.0
           Name=Arwiland
           GenericName=Dynamic Island & Living Notch
-          Comment=Ultra-Lightweight Pure-Rust Dynamic Island & Living Notch
+          Comment=Ultra-Lightweight Dynamic Island & Living Notch
           Exec=env MALLOC_ARENA_MAX=2 /usr/bin/arwiland
           Icon=arwiland
           Terminal=false
@@ -77,14 +77,14 @@ jobs:
 
           cat << 'EOF' > pkg-deb/DEBIAN/control
           Package: arwiland
-          Version: 0.0.4
+          Version: 0.0.5
           Section: utils
           Priority: optional
           Architecture: amd64
           Depends: libc6, curl
           Maintainer: Siti Arwiyah, S.Kom <yuimizuno86@gmail.com>
           Description: Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
-           Pure-Rust zero-GTK4 Dynamic Island & Living Notch with Media Player,
+           Dynamic Island & Living Notch with Media Player,
            Word-Synced Lyrics, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
           EOF
 
@@ -96,7 +96,7 @@ jobs:
 
           cat << EOF > "$RPM_TOP/SPECS/arwiland.spec"
           Name:           arwiland
-          Version:        0.0.4
+          Version:        0.0.5
           Release:        1
           Summary:        Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
           License:        MIT
@@ -105,7 +105,7 @@ jobs:
           Requires:       glibc, curl
 
           %description
-          Pure-Rust zero-GTK4 Dynamic Island & Living Notch with Media Player,
+          Dynamic Island & Living Notch with Media Player,
           Word-Synced Lyrics, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
 
           %install
@@ -138,10 +138,10 @@ jobs:
             Arwiland-Linux-x86_64-Portable.tar.gz
 
   # ===========================================================================
-  # 2. WINDOWS 10/11 NATIVE BUILD (Pure Rust Win32/WinRT, Zero DLLs!)
+  # 2. WINDOWS 10/11 NATIVE BUILD (.exe & Setup.exe)
   # ===========================================================================
   build-windows:
-    name: Build Windows 10/11 (Pure Rust - .exe & Setup.exe)
+    name: Build Windows 10/11 (.exe & Setup.exe)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -157,7 +157,7 @@ jobs:
         run: |
           Get-Item target\release\arwiland.exe | Select-Object Name, Length
 
-          # --- 1. Standalone .exe & Portable Zip (Single standalone .exe, zero external DLLs!) ---
+          # --- 1. Standalone .exe & Portable Zip ---
           Copy-Item target\release\arwiland.exe Arwiland-Windows-x64.exe
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item target\release\arwiland.exe dist-win\arwiland.exe
@@ -167,7 +167,7 @@ jobs:
           # --- 2. NSIS Installer (Setup.exe) ---
           $nsis = @'
           !include "MUI2.nsh"
-          Name "Arwiland v0.0.4"
+          Name "Arwiland v0.0.5 (2027 Edition)"
           OutFile "Arwiland-Windows-x64-Setup.exe"
           InstallDir "$LOCALAPPDATA\Programs\Arwiland"
           RequestExecutionLevel user
@@ -189,12 +189,12 @@ jobs:
           !insertmacro MUI_LANGUAGE "Indonesian"
           !insertmacro MUI_LANGUAGE "English"
 
-          VIProductVersion "0.0.4.0"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Arwiland"
+          VIProductVersion "0.0.5.0"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Arwiland 2027 Edition"
           VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Siti Arwiyah, S.Kom"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Arwiland - Dynamic Island & Living Notch Installer"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) Siti Arwiyah, S.Kom"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.4.0"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Arwiland 2027 Edition - Dynamic Island & Living Notch Installer"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2027 Siti Arwiyah, S.Kom"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.5.0"
 
           Section "Install"
             SetOutPath "$INSTDIR"
@@ -207,7 +207,7 @@ jobs:
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayIcon" "$INSTDIR\arwiland.exe,0"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "Publisher" "Siti Arwiyah, S.Kom"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.4"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.5"
           SectionEnd
 
           Section "Uninstall"
@@ -266,12 +266,12 @@ jobs:
       - name: Publish Release to GitHub Releases Tab
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.4-pure-rust' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.5' }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} — Pure Rust (Linux & Windows 10/11)', github.ref_name) || 'Arwiland v0.0.4-pure-rust — Pure Rust (Linux & Windows 10/11)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} (2027 Edition) — Linux & Windows 10/11', github.ref_name) || 'Arwiland v0.0.5 (2027 Edition) — Linux & Windows 10/11' }}
           body: |
-            ## 🏝️ Arwiland — Pure Rust (Zero GTK4)
-            Aplikasi **100% Native Pure Rust** yang ringan untuk **Linux** dan **Windows 10/11**. Pilih installer sesuai sistem operasi kamu:
+            ## 🏝️ Arwiland v0.0.5 — 2027 Edition
+            Aplikasi native yang ringan untuk **Linux** dan **Windows 10/11**. Pilih installer sesuai sistem operasi kamu:
 
             - 🪟 **Windows 10 / 11 (Installer)**: Unduh **`Arwiland-Windows-x64-Setup.exe`**
             - 🪟 **Windows 10 / 11 (Portable)**: Unduh **`Arwiland-Windows-x64-Portable.zip`** atau langsung **`Arwiland-Windows-x64.exe`**

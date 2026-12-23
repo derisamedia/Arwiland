@@ -81,6 +81,7 @@ pub enum UiAction {
     SettingCycleAnimPreset,
     SettingToggleHoverExpand,
     SettingToggleHoverShadow,
+    SettingToggleIdleEyes,
     SettingCycleLyricProvider(i32),
     SettingCycleLyricStyle,
     SettingCompactWidth(i32),
@@ -2120,7 +2121,7 @@ pub fn render_island(
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
-    let w = (ctx.cur_w as f32).clamp(200.0, cw - 4.0);
+    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
     let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
     let x0 = (cw - w) * 0.5;
     let is_bottom = ctx.app_state.island_position == "bottom";
@@ -2309,6 +2310,35 @@ fn draw_compact_top_bar(
     let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
     let m3 = ctx.active_m3_palette();
 
+    let has_expanded_toast =
+        ctx.expanded && ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0;
+
+    let mut op = op;
+    let eyes_allowed =
+        !has_expanded_toast && ctx.app_state.idle_eyes_enabled && !is_playing && !ctx.pomo_running && !ctx.alarm_ringing;
+    if eyes_allowed && ctx.idle_eyes_blend > 0.01 {
+        let blend = ctx.idle_eyes_blend.clamp(0.0, 1.0);
+        let eyes_op = op * ((blend - 0.22) / 0.78).clamp(0.0, 1.0);
+        if eyes_op > 0.01 {
+            crate::idle_eyes::draw_idle_eyes(
+                pixmap,
+                &ctx.idle_eyes,
+                inner_left,
+                inner_right,
+                center_y,
+                m3.primary,
+                false,
+                ctx.unread_notif_count,
+                eyes_op,
+            );
+        }
+        let info_op = op * (1.0 - blend * 1.9).clamp(0.0, 1.0);
+        if info_op <= 0.01 {
+            return;
+        }
+        op = info_op;
+    }
+
     let mut left_cursor = inner_left;
 
     if is_playing {
@@ -2403,9 +2433,6 @@ fn draw_compact_top_bar(
 
     let lyric_avail_w = (inner_right - left_cursor).max(12.0);
     let lyric_clip = HitRect::new(left_cursor, bar_y + 0.5, lyric_avail_w, COMPACT_H as f32 - 1.0);
-
-    let has_expanded_toast =
-        ctx.expanded && ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0;
 
     if has_expanded_toast {
         if let Some(ref notif) = ctx.active_notif_toast {
@@ -5097,7 +5124,7 @@ fn draw_page_settings(
     let en = is_english(&ctx.app_state.language);
     let cur_theme = ctx.app_state.resolved_theme();
 
-    fonts.draw_text_centered_y(
+    let title_w = fonts.draw_text_centered_y(
         pixmap,
         px,
         py + 7.0,
@@ -5105,6 +5132,21 @@ fn draw_page_settings(
         10.6,
         true,
         alpha_scale(rgba_u8(m3.primary, 255), op),
+        None,
+    );
+    let ver_txt = if en {
+        concat!("v", env!("CARGO_PKG_VERSION"), " • 2027 Edition")
+    } else {
+        concat!("v", env!("CARGO_PKG_VERSION"), " • Edisi 2027")
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + title_w + 8.0,
+        py + 7.0,
+        ver_txt,
+        10.0,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface_variant, 200), op),
         None,
     );
     let m = &ctx.cached_metrics;
@@ -5539,25 +5581,33 @@ fn draw_page_settings(
         rry += row_stride;
     }
 
-    // Bottom 2-column M3 switch row: Run on Startup (left) | Hover Shadow (right)
+    // Bottom 3-column M3 switch row: Startup | Shadow | Idle Eyes
     let start_y = ry.max(rry) + 5.0;
     let start_h = 30.0;
+    let tri_gap = 8.0;
+    let tri_w = (pw - tri_gap * 2.0) / 3.0;
     let bottom_switches = [
         (
             px,
-            if en { "Run on Startup" } else { "Mulai saat Login" },
+            if en { "Startup" } else { "Autostart" },
             st.run_on_startup,
             UiAction::ToggleStartup,
         ),
         (
-            rx,
-            if en { "Expand Shadow" } else { "Bayangan Expand" },
+            px + tri_w + tri_gap,
+            if en { "Shadow" } else { "Bayangan" },
             st.hover_shadow_enabled,
             UiAction::SettingToggleHoverShadow,
         ),
+        (
+            px + (tri_w + tri_gap) * 2.0,
+            if en { "Idle Eyes" } else { "Mata Idle" },
+            st.idle_eyes_enabled,
+            UiAction::SettingToggleIdleEyes,
+        ),
     ];
     for (bx, label, is_on, act) in bottom_switches {
-        let row_r = HitRect::new(bx, start_y, col_w, start_h);
+        let row_r = HitRect::new(bx, start_y, tri_w, start_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
         let (sbg, sbg_a) = if hov {
             (m3.surface_high, gt.surface_high_a)
@@ -5568,7 +5618,7 @@ fn draw_page_settings(
             pixmap,
             bx,
             start_y,
-            col_w,
+            tri_w,
             start_h,
             (14.0, 14.0, 14.0, 14.0),
             sbg,
@@ -5581,14 +5631,14 @@ fn draw_page_settings(
             bx + 12.0,
             start_y + start_h * 0.5,
             label,
-            11.4,
+            11.2,
             false,
             alpha_scale(rgba_u8(m3.on_surface, 245), op),
             None,
         );
         draw_m3_switch(
             pixmap,
-            bx + col_w - 44.0,
+            bx + tri_w - 43.0,
             start_y + (start_h - 20.0) * 0.5,
             is_on,
             hov,
@@ -5631,7 +5681,7 @@ mod tests {
             let active_h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
             assert!(active_h >= 380, "expected full settings height, got {active_h}");
 
-            // Every theme must expose all 3 theme switcher buttons in Settings hitmap
+            // Every theme must expose all 3 theme switcher buttons & Idle Eyes toggle in Settings hitmap
             for target in [UiTheme::Classic, UiTheme::Material3, UiTheme::Material3Glass] {
                 assert!(
                     hitmap
@@ -5643,6 +5693,14 @@ mod tests {
                     target
                 );
             }
+            assert!(
+                hitmap
+                    .items
+                    .iter()
+                    .any(|(_, act)| *act == UiAction::SettingToggleIdleEyes),
+                "theme {:?} missing Idle Eyes toggle in Settings",
+                theme
+            );
 
             // Sample shell pixel inside the island top bar margin (x=center-180, y=4)
             let sx = (CANVAS_WIDTH / 2 - 180) as usize;
@@ -5699,5 +5757,131 @@ mod tests {
             max_diff <= 2,
             "pre-composited BlendMode::Source diverged from SourceOver by {max_diff} (>2)"
         );
+    }
+
+    #[test]
+    fn idle_eyes_render_all_moods_cleanly_across_themes() {
+        use crate::idle_eyes::EyeMood;
+        use crate::runtime::{IDLE_EYES_COMPACT_W, IDLE_EYES_DELAY_SECS};
+
+        let mut fonts = FontEngine::load().expect("FontEngine::load failed");
+        let mut pixmap = Pixmap::new(CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32).unwrap();
+        let mut hitmap = UiHitMap::default();
+        let dump_dir = std::env::var("ARWILAND_DUMP_DIR").ok();
+
+        let moods = [
+            ("neutral", EyeMood::Neutral, 0.0f32, 0.0f32),
+            ("glance_right", EyeMood::Neutral, 0.85, -0.2),
+            ("happy", EyeMood::Happy, 0.0, 0.0),
+            ("pleased", EyeMood::Pleased, 0.0, 0.0),
+            ("wink_left", EyeMood::WinkLeft, 0.2, 0.0),
+            ("wink_right", EyeMood::WinkRight, -0.2, 0.0),
+            ("curious", EyeMood::Curious, 0.7, -0.2),
+            ("sparkle", EyeMood::Sparkle, 0.0, 0.0),
+            ("love", EyeMood::Love, 0.0, 0.0),
+            ("sleepy", EyeMood::Sleepy, 0.0, 0.3),
+            ("sleeping", EyeMood::Sleeping, 0.0, 0.4),
+            ("surprised", EyeMood::Surprised, 0.0, -0.15),
+        ];
+
+        let mut sheet = if dump_dir.is_some() {
+            Some(image::RgbaImage::new(260 * 3, (56 * moods.len()) as u32))
+        } else {
+            None
+        };
+
+        for (col_idx, theme) in [UiTheme::Classic, UiTheme::Material3, UiTheme::Material3Glass]
+            .iter()
+            .enumerate()
+        {
+            let mut ctx = make_ctx(*theme);
+            ctx.expanded = false;
+            ctx.cur_w = IDLE_EYES_COMPACT_W;
+            ctx.cur_h = COMPACT_H;
+            ctx.cached_media.has_player = false;
+            ctx.cached_media.playing = false;
+            ctx.pomo_running = false;
+            ctx.alarm_ringing = false;
+            // Before inactivity delay elapses, idle eyes should NOT be active yet
+            ctx.idle_inactivity_secs = 0.0;
+            ctx.idle_eyes_blend = 0.0;
+            assert!(!ctx.is_idle_eyes_active());
+            // Once inactivity delay has elapsed, idle eyes become active
+            ctx.idle_inactivity_secs = IDLE_EYES_DELAY_SECS;
+            ctx.idle_eyes_blend = 1.0;
+            assert!(ctx.is_idle_eyes_active());
+
+            for (row_idx, (name, mood, gx, gy)) in moods.iter().enumerate() {
+                ctx.idle_eyes.set_preview_state(*mood, *gx, *gy, 0.65);
+                let h = render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+                assert!(h >= 38, "mood {name} theme {:?} height too small: {h}", theme);
+
+                // Verify at least some bright eye pixels were rendered inside the center region
+                let cx = (CANVAS_WIDTH / 2) as usize;
+                let mut bright_px = 0usize;
+                for y in 6..32usize {
+                    for x in (cx - 48)..(cx + 48) {
+                        let idx = (y * CANVAS_WIDTH as usize + x) * 4;
+                        let r = pixmap.data()[idx];
+                        let g = pixmap.data()[idx + 1];
+                        let b = pixmap.data()[idx + 2];
+                        if r > 140 || g > 140 || b > 140 {
+                            bright_px += 1;
+                        }
+                    }
+                }
+                assert!(
+                    bright_px >= 20,
+                    "expected visible bright eye pixels for mood {name} on {:?}, got {bright_px}",
+                    theme
+                );
+
+                if let Some(ref mut img) = sheet {
+                    let src = pixmap.data();
+                    let crop_x0 = (CANVAS_WIDTH as u32 - 260) / 2;
+                    for y in 0..56u32 {
+                        for x in 0..260u32 {
+                            let fx = x as f32 / 260.0;
+                            let fy = y as f32 / 56.0;
+                            let bg_r = 46.0 + fx * 64.0 + fy * 32.0;
+                            let bg_g = 28.0 + fy * 34.0;
+                            let bg_b = 128.0 + (1.0 - fy) * 52.0;
+                            let sx = crop_x0 + x;
+                            let idx = ((y * CANVAS_WIDTH as u32 + sx) * 4) as usize;
+                            let sr = src[idx] as f32;
+                            let sg = src[idx + 1] as f32;
+                            let sb = src[idx + 2] as f32;
+                            let sa = src[idx + 3] as f32 / 255.0;
+                            let inv = 1.0 - sa;
+                            img.put_pixel(
+                                col_idx as u32 * 260 + x,
+                                row_idx as u32 * 56 + y,
+                                image::Rgba([
+                                    (sr + bg_r * inv).clamp(0.0, 255.0) as u8,
+                                    (sg + bg_g * inv).clamp(0.0, 255.0) as u8,
+                                    (sb + bg_b * inv).clamp(0.0, 255.0) as u8,
+                                    255,
+                                ]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(d), Some(img)) = (dump_dir, sheet) {
+            let _ = img.save(std::path::Path::new(&d).join("idle_eyes_sheet.png"));
+        }
+
+        // Verify >20s idle progression: awake -> sleepy -> sleeping -> hover wake-up
+        let mut eyes = crate::idle_eyes::IdleEyesState::default();
+        eyes.tick(0.05, None, 10.0);
+        assert!(!matches!(eyes.mood, EyeMood::Sleepy | EyeMood::Sleeping));
+        eyes.tick(0.05, None, crate::idle_eyes::EYES_SLEEPY_AFTER_SECS + 0.5);
+        assert_eq!(eyes.mood, EyeMood::Sleepy);
+        eyes.tick(0.05, None, crate::idle_eyes::EYES_SLEEPING_AFTER_SECS + 0.5);
+        assert_eq!(eyes.mood, EyeMood::Sleeping);
+        eyes.tick(0.05, Some((0.0, 0.0)), 0.0);
+        assert_eq!(eyes.mood, EyeMood::Surprised);
     }
 }

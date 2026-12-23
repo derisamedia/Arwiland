@@ -362,7 +362,7 @@ impl X11OverlayWindow {
         conn.create_gc(gc, win, &CreateGCAux::new())
             .map_err(|e| format!("create_gc failed: {e}"))?;
 
-        // Cache X11 keyboard mapping once for lightweight pure-Rust text input
+        // Cache X11 keyboard mapping once for lightweight native text input
         let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
         let (keysyms_per_keycode, keysyms) = conn
             .get_keyboard_mapping(min_keycode, count)
@@ -370,6 +370,29 @@ impl X11OverlayWindow {
             .and_then(|c| c.reply().ok())
             .map(|r| (r.keysyms_per_keycode, r.keysyms))
             .unwrap_or((0, Vec::new()));
+
+        // Apply a minimal input shape BEFORE mapping so the full 880x420 canvas never
+        // intercepts stray hover/click events during startup before the real pill size is set.
+        let init_rect = Rectangle {
+            x: (width / 2).saturating_sub(8) as i16,
+            y: if is_bottom {
+                height.saturating_sub(16) as i16
+            } else {
+                0
+            },
+            width: 16,
+            height: 16,
+        };
+        let _ = shape::rectangles(
+            &conn,
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            win,
+            0,
+            0,
+            &[init_rect],
+        );
 
         conn.map_window(win)
             .map_err(|e| format!("map_window failed: {e}"))?;
@@ -514,7 +537,7 @@ impl X11OverlayWindow {
 
     pub fn set_input_region(&self, pill_width: i32, pill_height: i32) {
         let pw = pill_width.clamp(16, self.width as i32);
-        let ph = (pill_height + 6).clamp(16, self.height as i32);
+        let ph = pill_height.clamp(16, self.height as i32);
         let px = ((self.width as i32 - pw) / 2).max(0);
         let py = if self.is_bottom {
             (self.height as i32 - ph).max(0)
@@ -694,7 +717,11 @@ impl X11OverlayWindow {
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     out.push(WindowEvent::MonitorChanged);
                 }
-                Event::EnterNotify(e) => out.push(WindowEvent::PointerEnter(e.event_x, e.event_y)),
+                Event::EnterNotify(e) => {
+                    if e.mode == xproto::NotifyMode::NORMAL {
+                        out.push(WindowEvent::PointerEnter(e.event_x, e.event_y));
+                    }
+                }
                 Event::LeaveNotify(_) => out.push(WindowEvent::PointerLeave),
                 Event::MotionNotify(e) => {
                     if let Some(WindowEvent::PointerMove(px, py)) = out.last_mut() {

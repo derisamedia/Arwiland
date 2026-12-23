@@ -1517,7 +1517,7 @@ fn decode_base64_simple(input: &str) -> Vec<u8> {
     out
 }
 
-/// Pure-Rust KuGou KRC (`fmt=krc`) Word-by-Word Karaoke Fetcher & Zlib/XOR Decoder (zero Python needed!)
+/// KuGou KRC (`fmt=krc`) Word-by-Word Karaoke Fetcher & Zlib/XOR Decoder
 fn try_fetch_kugou_krc(clean_title: &str, artist: &str) -> Option<TrackLyricsState> {
     let keyword = format!("{} {}", clean_title, artist).trim().to_string();
     if keyword.is_empty() {

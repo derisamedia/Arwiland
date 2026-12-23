@@ -568,6 +568,8 @@ pub struct AppState {
     pub language: String,
     #[serde(default = "default_true")]
     pub prayer_enabled: bool,
+    #[serde(default = "default_true")]
+    pub idle_eyes_enabled: bool,
 }
 
 impl Default for AppState {
@@ -630,6 +632,7 @@ impl Default for AppState {
             dynamic_color: true,
             language: default_language(),
             prayer_enabled: true,
+            idle_eyes_enabled: true,
         }
     }
 }
