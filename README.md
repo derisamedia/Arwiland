@@ -11,12 +11,6 @@
 
 ## Preview
 
-### Video Demo
-
-![Arwiland Video Demo](preview/previewvideo.webp)
-
-*Full 60fps HD video: [`preview/previewvideo.mp4`](preview/previewvideo.mp4)*
-
 ### Desktop Overview
 
 ![Arwiland Desktop Overview](preview/1.png)
