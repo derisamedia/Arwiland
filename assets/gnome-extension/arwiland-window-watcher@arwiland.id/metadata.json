@@ -1,0 +1,16 @@
+{
+  "uuid": "arwiland-window-watcher@arwiland.id",
+  "name": "Arwiland Window Watcher",
+  "description": "Reports whether the active window on the primary monitor is maximized or fullscreen to Arwiland.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52"
+  ],
+  "version": 1
+}

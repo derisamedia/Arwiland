@@ -4,7 +4,13 @@ set -euo pipefail
 # Jika dijalankan dengan sudo, jalankan ulang sebagai user asli agar tidak salah membaca /root
 if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
     echo "==> Terdeteksi menggunakan sudo, mengalihkan ke user '$SUDO_USER'..."
-    exec sudo -u "$SUDO_USER" HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)" "$0" "$@"
+    TARGET_UID="$(id -u "$SUDO_USER")"
+    TARGET_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    exec sudo -u "$SUDO_USER" \
+        HOME="$TARGET_HOME" \
+        XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+        "$0" "$@"
 fi
 
 cd "$(dirname "$0")"
@@ -79,6 +85,43 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 fi
 
+# Pasang helper ekstensi GNOME Shell (opsional) agar deteksi window maximize native Wayland bekerja di GNOME
+GNOME_EXT_UUID="arwiland-window-watcher@arwiland.id"
+GNOME_EXT_SRC="$(pwd)/assets/gnome-extension/$GNOME_EXT_UUID"
+GNOME_EXT_STATUS=""
+if [ -d "$GNOME_EXT_SRC" ] && command -v gnome-shell >/dev/null 2>&1; then
+    GNOME_EXT_DST="$HOME/.local/share/gnome-shell/extensions/$GNOME_EXT_UUID"
+    mkdir -p "$GNOME_EXT_DST"
+    cp -f "$GNOME_EXT_SRC/metadata.json" "$GNOME_EXT_DST/metadata.json"
+    cp -f "$GNOME_EXT_SRC/extension.js" "$GNOME_EXT_DST/extension.js"
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        # Tunggu GNOME Shell mengenali direktori ekstensi baru via FileMonitor sebelum enable
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            if gnome-extensions info "$GNOME_EXT_UUID" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.2
+        done
+        if gnome-extensions enable "$GNOME_EXT_UUID" >/dev/null 2>&1; then
+            GNOME_EXT_STATUS="aktif ($GNOME_EXT_UUID)"
+        else
+            # Fallback untuk GNOME Wayland versi lama yang baru memuat ekstensi baru setelah login ulang
+            if command -v gsettings >/dev/null 2>&1; then
+                CUR_EXTS="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+                if [ -n "$CUR_EXTS" ] && [[ "$CUR_EXTS" != *"$GNOME_EXT_UUID"* ]]; then
+                    if [ "$CUR_EXTS" = "@as []" ] || [ "$CUR_EXTS" = "[]" ]; then
+                        NEW_EXTS="['$GNOME_EXT_UUID']"
+                    else
+                        NEW_EXTS="${CUR_EXTS%]*}, '$GNOME_EXT_UUID']"
+                    fi
+                    gsettings set org.gnome.shell enabled-extensions "$NEW_EXTS" 2>/dev/null || true
+                fi
+            fi
+            GNOME_EXT_STATUS="terpasang (logout & login ulang sekali agar aktif di GNOME Shell)"
+        fi
+    fi
+fi
+
 echo "==> [4/4] Menjalankan Arwiland di background..."
 if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     nohup env MALLOC_ARENA_MAX=2 "$APP_BIN_DIR/arwiland" >/dev/null 2>&1 </dev/null &
@@ -92,3 +135,6 @@ echo "    • Menu Aplikasi : $APP_DESKTOP_DIR/arwiland.desktop"
 echo "    • Autostart     : $APP_AUTOSTART_DIR/arwiland.desktop"
 echo "    • Ikon Aplikasi : $APP_ICON_DIR/arwiland.svg"
 echo "    • Paket Portable: $DIST_DIR/"
+if [ -n "$GNOME_EXT_STATUS" ]; then
+    echo "    • GNOME Watcher : $GNOME_EXT_STATUS"
+fi

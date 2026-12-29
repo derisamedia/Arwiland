@@ -10,11 +10,15 @@ use tiny_skia::{
 use crate::album_art::AlbumArt;
 use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
-use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
+use crate::runtime::{
+    ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H, MAXIMIZED_COMPACT_H,
+    MIN_ISLAND_W,
+};
 use crate::state::{
     display_media_title, display_notif_app_name, display_todo_text,
     is_english, prayer_display_name, resolve_accent_palette, M3Palette, UiTheme, ACCENT_PRESETS,
 };
+use crate::weather::WeatherCondition;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct HitRect {
@@ -51,6 +55,7 @@ pub enum UiAction {
     MediaNext,
     MediaSeekBar,
     SelectMediaSubTab(u8),
+    WeatherRefresh,
     VolMute,
     VolBar,
     BrightBar,
@@ -82,6 +87,7 @@ pub enum UiAction {
     SettingToggleHoverExpand,
     SettingToggleHoverShadow,
     SettingToggleIdleEyes,
+    SettingToggleShrinkOnMaximize,
     SettingCycleLyricProvider(i32),
     SettingCycleLyricStyle,
     SettingCompactWidth(i32),
@@ -1736,6 +1742,7 @@ fn draw_m3_linear_progress(
 }
 
 /// Signature ArchiveTune / Material 3 Expressive Wavy Seek Bar with vertical pill thumb & stop dot.
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn draw_m3_wavy_seekbar(
     pixmap: &mut Pixmap,
@@ -2121,8 +2128,8 @@ pub fn render_island(
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
-    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
-    let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
+    let w = (ctx.cur_w as f32).clamp(MIN_ISLAND_W as f32, cw - 4.0);
+    let h = (ctx.cur_h as f32).clamp(MAXIMIZED_COMPACT_H as f32, ch - 2.0);
     let x0 = (cw - w) * 0.5;
     let is_bottom = ctx.app_state.island_position == "bottom";
     let y0 = if is_bottom { ch - h } else { 0.0 };
@@ -2133,14 +2140,17 @@ pub fn render_island(
     let m3 = ctx.active_m3_palette();
     let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
     let exp_h = ctx.expanded_target_h.max(160.0) as f32;
+    let compact_t = ((h - MAXIMIZED_COMPACT_H as f32)
+        / (COMPACT_H as f32 - MAXIMIZED_COMPACT_H as f32))
+        .clamp(0.0, 1.0);
     let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
-    let ear_r = 14.0;
+    let ear_r = 8.0 + compact_t * 6.0;
     let shape_r = if style == "notch" {
-        18.0 + raw_prog * 8.0
+        10.0 + compact_t * 8.0 + raw_prog * 8.0
     } else if style == "dock" {
-        12.0 + raw_prog * 6.0
+        7.0 + compact_t * 5.0 + raw_prog * 6.0
     } else {
-        19.0 + raw_prog * 9.0
+        10.0 + compact_t * 9.0 + raw_prog * 9.0
     };
     let shell_alpha = if gt.glass { M3_GLASS_SHELL_ALPHA } else { 255 };
     let bg_rgba = shell_bg_rgba(style, &m3, shell_alpha);
@@ -2160,7 +2170,11 @@ pub fn render_island(
         pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    let pad_x = if style == "notch" { 22.0 } else { 16.0 };
+    let pad_x = if style == "notch" {
+        13.0 + compact_t * 9.0
+    } else {
+        10.0 + compact_t * 6.0
+    };
     let inner_left = x0 + pad_x;
     let inner_right = x0 + w - pad_x;
 
@@ -2198,7 +2212,8 @@ pub fn render_island(
         }
     }
 
-    let bar_y = if is_bottom { ch - COMPACT_H as f32 } else { 0.0 };
+    let bar_h = h.min(COMPACT_H as f32);
+    let bar_y = if is_bottom { ch - bar_h } else { 0.0 };
     let body_x = x0 + 20.0;
     let body_w = (w - 40.0).max(120.0);
 
@@ -2217,7 +2232,16 @@ pub fn render_island(
 
     if !is_bottom {
         if compact_op > 0.02 {
-            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+            draw_compact_top_bar(
+                pixmap,
+                fonts,
+                ctx,
+                inner_left,
+                inner_right,
+                bar_y,
+                bar_h,
+                compact_op,
+            );
         }
         if header_op > 0.02 {
             let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
@@ -2278,7 +2302,16 @@ pub fn render_island(
 
     if is_bottom {
         if compact_op > 0.02 {
-            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+            draw_compact_top_bar(
+                pixmap,
+                fonts,
+                ctx,
+                inner_left,
+                inner_right,
+                bar_y,
+                bar_h,
+                compact_op,
+            );
         }
         if header_op > 0.02 {
             let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
@@ -2293,6 +2326,7 @@ pub fn render_island(
     ((h + sp).ceil() as u16 + 4).min(pixmap.height() as u16)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_compact_top_bar(
     pixmap: &mut Pixmap,
     fonts: &mut FontEngine,
@@ -2300,13 +2334,18 @@ fn draw_compact_top_bar(
     inner_left: f32,
     inner_right: f32,
     bar_y: f32,
+    bar_h: f32,
     op: f32,
 ) {
     let op = op.clamp(0.0, 1.0);
     if op <= 0.01 {
         return;
     }
-    let center_y = bar_y + COMPACT_H as f32 * 0.5;
+    let center_y = bar_y + bar_h * 0.5;
+    let compact_t = ((bar_h - MAXIMIZED_COMPACT_H as f32)
+        / (COMPACT_H as f32 - MAXIMIZED_COMPACT_H as f32))
+        .clamp(0.0, 1.0);
+    let eye_scale = (bar_h / COMPACT_H as f32).clamp(0.56, 1.0);
     let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
     let m3 = ctx.active_m3_palette();
 
@@ -2326,6 +2365,7 @@ fn draw_compact_top_bar(
                 inner_left,
                 inner_right,
                 center_y,
+                eye_scale,
                 m3.primary,
                 false,
                 ctx.unread_notif_count,
@@ -2338,6 +2378,109 @@ fn draw_compact_top_bar(
         }
         op = info_op;
     }
+
+    // Ultra-slim miniature centered bar when a window is maximized so tabs & header remain unobstructed
+    let slim_op = op * ((0.55 - compact_t) / 0.35).clamp(0.0, 1.0);
+    if slim_op > 0.01 {
+        let (time_display, time_col) = if ctx.pomo_running {
+            let m = ctx.pomo_remaining_secs / 60;
+            let s = ctx.pomo_remaining_secs % 60;
+            let col = if ctx.pomo_break_mode {
+                rgba_u8(m3.tertiary, 255)
+            } else {
+                rgba_u8(m3.primary, 255)
+            };
+            (format!("{:02}:{:02}", m, s), col)
+        } else {
+            (ctx.clock_str.clone(), rgba_u8(m3.on_surface, 248))
+        };
+        let font_sz = 10.4;
+        let tw = fonts.measure_width(&time_display, font_sz, true);
+        let lead_w = if is_playing { 3.0 * 2.0 + 2.0 * 1.6 } else { 4.8 };
+        let lead_gap = 5.5;
+        let unread_str = if ctx.unread_notif_count > 0 {
+            Some(ctx.unread_notif_count.min(99).to_string())
+        } else {
+            None
+        };
+        let badge_w = unread_str
+            .as_ref()
+            .map(|s| (fonts.measure_width(s, 8.6, true) + 7.0).max(13.0))
+            .unwrap_or(0.0);
+        let badge_extra = if badge_w > 0.0 { 5.0 + badge_w } else { 0.0 };
+        let total_w = lead_w + lead_gap + tw + badge_extra;
+        let mut cx = ((inner_left + inner_right - total_w) * 0.5).max(inner_left);
+
+        if is_playing {
+            let bar_w = 2.0f32;
+            let gap = 1.6f32;
+            for i in 0..3 {
+                let phase_off = i as f64 * 1.35;
+                let amp = ((ctx.wave_phase + phase_off).sin() * 0.5 + 0.5).clamp(0.20, 1.0) as f32;
+                let bh = 3.0 + amp * 6.8;
+                let bx = cx + i as f32 * (bar_w + gap);
+                let col = if i == 1 {
+                    rgba_u8(m3.primary, 252)
+                } else if i == 2 {
+                    rgba_u8(m3.tertiary, 232)
+                } else {
+                    rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.20), 230)
+                };
+                fill_round_rect(pixmap, bx, center_y - bh * 0.5, bar_w, bh, 1.0, alpha_scale(col, slim_op));
+            }
+        } else {
+            let dot_col = if ctx.pomo_running && ctx.pomo_break_mode {
+                rgba_u8(m3.tertiary, 252)
+            } else {
+                rgba_u8(m3.primary, if ctx.pomo_running || ctx.unread_notif_count > 0 { 250 } else { 210 })
+            };
+            fill_circle(pixmap, cx + 2.4, center_y, 2.3, alpha_scale(dot_col, slim_op));
+        }
+        cx += lead_w + lead_gap;
+
+        let drawn_w = fonts.draw_text_centered_y(
+            pixmap,
+            cx,
+            center_y,
+            &time_display,
+            font_sz,
+            true,
+            alpha_scale(time_col, slim_op),
+            None,
+        );
+        cx += drawn_w;
+
+        if let Some(ref b_txt) = unread_str {
+            cx += 5.0;
+            let bw = fonts.measure_width(b_txt, 8.6, true);
+            let pill_h = 12.5;
+            fill_round_rect(
+                pixmap,
+                cx,
+                center_y - pill_h * 0.5,
+                badge_w,
+                pill_h,
+                pill_h * 0.5,
+                alpha_scale(rgba_u8(m3.primary_container, 255), slim_op),
+            );
+            fonts.draw_text_centered_y(
+                pixmap,
+                cx + (badge_w - bw) * 0.5,
+                center_y,
+                b_txt,
+                8.6,
+                true,
+                alpha_scale(rgba_u8(m3.on_primary_container, 255), slim_op),
+                None,
+            );
+        }
+    }
+
+    let full_op = op * ((compact_t - 0.35) / 0.40).clamp(0.0, 1.0);
+    if full_op <= 0.01 {
+        return;
+    }
+    let op = full_op;
 
     let mut left_cursor = inner_left;
 
@@ -3564,6 +3707,7 @@ fn draw_pill_btn(
 // PAGE 1: MEDIA + 3-LINE ROLLING KARAOKE LYRICS
 // =============================================================================
 
+#[allow(dead_code)]
 fn draw_album_art(pixmap: &mut Pixmap, art: &AlbumArt, x: f32, y: f32, op: f32) {
     let op = op.clamp(0.0, 1.0);
     if op <= 0.01 {
@@ -3615,6 +3759,1301 @@ fn draw_album_art(pixmap: &mut Pixmap, art: &AlbumArt, x: f32, y: f32, op: f32) 
     }
 }
 
+/// Material 3 Expressive 270° Arc Progress Gauge with rounded caps & track gap.
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_arc_gauge(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    frac: f32,
+    active_rgb: (u8, u8, u8),
+    track_rgb: (u8, u8, u8),
+    op: f32,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    // 270-degree sweep starting from bottom-left (135 deg) clockwise to bottom-right (405 deg)
+    let start_deg = 135.0f32;
+    let total_sweep = 270.0f32;
+    let gap_deg = 16.0f32;
+
+    let stroke_arc = |pixmap: &mut Pixmap, a0_deg: f32, a1_deg: f32, rgb: (u8, u8, u8), a: u8| {
+        let sweep = a1_deg - a0_deg;
+        if sweep <= 1.5 {
+            return;
+        }
+        let segs = ((sweep / 7.5).ceil() as usize).max(4);
+        let mut pb = PathBuilder::new();
+        for i in 0..=segs {
+            let deg = a0_deg + sweep * (i as f32 / segs as f32);
+            let rad = deg.to_radians();
+            let px = cx + radius * rad.cos();
+            let py = cy + radius * rad.sin();
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let col = alpha_scale(rgba_u8(rgb, a), op);
+            let paint = paint_rgba(col.0, col.1, col.2, col.3);
+            let stroke = Stroke {
+                width: stroke_w,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    };
+
+    let active_sweep = if frac > 0.008 {
+        (total_sweep * frac).max(6.0).min(total_sweep)
+    } else {
+        0.0
+    };
+
+    if active_sweep > 0.0 {
+        stroke_arc(pixmap, start_deg, start_deg + active_sweep, active_rgb, 255);
+    }
+
+    let track_start = if active_sweep > 0.0 {
+        start_deg + active_sweep + gap_deg
+    } else {
+        start_deg
+    };
+    let track_end = start_deg + total_sweep;
+    if track_end - track_start > 4.0 {
+        stroke_arc(pixmap, track_start, track_end, track_rgb, 235);
+    }
+}
+
+/// Crisp miniature vector map pin icon for Google Pixel Weather location pill.
+fn draw_map_pin_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    col: (u8, u8, u8, u8),
+    hole_col: (u8, u8, u8, u8),
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy + 4.8);
+    pb.cubic_to(cx - 3.6, cy + 1.4, cx - 3.8, cy - 1.4, cx - 3.5, cy - 2.2);
+    pb.cubic_to(cx - 2.9, cy - 4.4, cx + 2.9, cy - 4.4, cx + 3.5, cy - 2.2);
+    pb.cubic_to(cx + 3.8, cy - 1.4, cx + 3.6, cy + 1.4, cx, cy + 4.8);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    fill_circle(pixmap, cx, cy - 1.3, 1.35, hole_col);
+}
+
+/// Crisp circular refresh arrow icon for Weather refresh button.
+fn draw_refresh_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: (u8, u8, u8, u8)) {
+    let r = 4.3f32;
+    let mut pb = PathBuilder::new();
+    let segs = 16usize;
+    let a0 = -35.0f32;
+    let a1 = 250.0f32;
+    for i in 0..=segs {
+        let rad = (a0 + (a1 - a0) * (i as f32 / segs as f32)).to_radians();
+        let px = cx + r * rad.cos();
+        let py = cy + r * rad.sin();
+        if i == 0 {
+            pb.move_to(px, py);
+        } else {
+            pb.line_to(px, py);
+        }
+    }
+    if let Some(path) = pb.finish() {
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        let st = Stroke {
+            width: 1.45,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+    }
+    // Arrowhead at top-right of arc
+    let tip_x = cx + r * (-35.0f32).to_radians().cos();
+    let tip_y = cy + r * (-35.0f32).to_radians().sin();
+    draw_line(pixmap, tip_x + 0.3, tip_y - 2.6, tip_x + 0.4, tip_y + 0.4, 1.4, col);
+    draw_line(pixmap, tip_x - 2.5, tip_y + 0.3, tip_x + 0.4, tip_y + 0.4, 1.4, col);
+}
+
+/// Crisp mini up/down chevron for High/Low temperature pill.
+fn draw_mini_temp_arrow(pixmap: &mut Pixmap, cx: f32, cy: f32, up: bool, col: (u8, u8, u8, u8)) {
+    if up {
+        draw_line(pixmap, cx - 2.3, cy + 1.2, cx, cy - 1.8, 1.35, col);
+        draw_line(pixmap, cx, cy - 1.8, cx + 2.3, cy + 1.2, 1.35, col);
+    } else {
+        draw_line(pixmap, cx - 2.3, cy - 1.2, cx, cy + 1.8, 1.35, col);
+        draw_line(pixmap, cx, cy + 1.8, cx + 2.3, cy - 1.2, 1.35, col);
+    }
+}
+
+/// Crisp mini speaker / muted icon for the inline Material 3 volume card.
+fn draw_mini_speaker_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    muted: bool,
+    col: (u8, u8, u8, u8),
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.2, cy - 1.9);
+    pb.line_to(cx - 2.6, cy - 1.9);
+    pb.line_to(cx + 0.5, cy - 4.8);
+    pb.line_to(cx + 0.5, cy + 4.8);
+    pb.line_to(cx - 2.6, cy + 1.9);
+    pb.line_to(cx - 5.2, cy + 1.9);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    if muted {
+        draw_line(pixmap, cx + 2.2, cy - 2.4, cx + 5.8, cy + 2.4, 1.45, col);
+        draw_line(pixmap, cx + 5.8, cy - 2.4, cx + 2.2, cy + 2.4, 1.45, col);
+    } else {
+        let mut wp = PathBuilder::new();
+        wp.move_to(cx + 2.4, cy - 2.2);
+        wp.quad_to(cx + 4.4, cy, cx + 2.4, cy + 2.2);
+        wp.move_to(cx + 4.2, cy - 3.8);
+        wp.quad_to(cx + 6.9, cy, cx + 4.2, cy + 3.8);
+        if let Some(p) = wp.finish() {
+            let paint = paint_rgba(col.0, col.1, col.2, col.3);
+            let st = Stroke {
+                width: 1.3,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
+        }
+    }
+}
+
+/// Plump flat-bottomed Google Pixel Weather geometric cloud.
+fn draw_pixel_cloud_shape(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    body_rgb: (u8, u8, u8),
+    shade_rgb: (u8, u8, u8),
+    op: f32,
+) {
+    let base_w = 34.0 * s;
+    let base_h = 13.5 * s;
+    let base_x = cx - base_w * 0.5;
+    let base_y = cy + 0.5 * s;
+    // Soft bottom shadow puff
+    fill_round_rect(
+        pixmap,
+        base_x,
+        base_y + 1.2 * s,
+        base_w,
+        base_h,
+        base_h * 0.5,
+        alpha_scale(rgba_u8(shade_rgb, 245), op),
+    );
+    // Main cloud silhouette puffs
+    fill_circle(
+        pixmap,
+        cx - 5.2 * s,
+        cy - 1.8 * s,
+        10.8 * s,
+        alpha_scale(rgba_u8(body_rgb, 255), op),
+    );
+    fill_circle(
+        pixmap,
+        cx + 6.4 * s,
+        cy + 1.2 * s,
+        8.6 * s,
+        alpha_scale(rgba_u8(body_rgb, 255), op),
+    );
+    fill_round_rect(
+        pixmap,
+        base_x,
+        base_y,
+        base_w,
+        base_h - 1.0 * s,
+        (base_h - 1.0 * s) * 0.5,
+        alpha_scale(rgba_u8(body_rgb, 255), op),
+    );
+}
+
+/// Layered colorful Google Pixel Weather crescent moon with tiny 4-point sparkle stars.
+fn draw_pixel_moon(pixmap: &mut Pixmap, cx: f32, cy: f32, s: f32, op: f32) {
+    // Smooth flat crescent Bezier silhouette (cleanly works on any background/glass!)
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + 3.5 * s, cy - 13.8 * s);
+    pb.cubic_to(
+        cx - 10.5 * s,
+        cy - 14.5 * s,
+        cx - 16.0 * s,
+        cy + 5.5 * s,
+        cx - 3.5 * s,
+        cy + 13.2 * s,
+    );
+    pb.cubic_to(
+        cx + 4.8 * s,
+        cy + 16.5 * s,
+        cx + 14.0 * s,
+        cy + 10.8 * s,
+        cx + 14.5 * s,
+        cy + 5.2 * s,
+    );
+    pb.cubic_to(
+        cx + 6.5 * s,
+        cy + 8.6 * s,
+        cx - 3.0 * s,
+        cy + 3.2 * s,
+        cx - 2.6 * s,
+        cy - 4.8 * s,
+    );
+    pb.cubic_to(
+        cx - 2.3 * s,
+        cy - 9.2 * s,
+        cx + 0.4 * s,
+        cy - 12.2 * s,
+        cx + 3.5 * s,
+        cy - 13.8 * s,
+    );
+    pb.close();
+    if let Some(p) = pb.finish() {
+        let col = alpha_scale((230, 236, 255, 252), op);
+        let paint = paint_rgba(col.0, col.1, col.2, col.3);
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    // Two cute Pixel sparkle stars
+    if s >= 0.45 {
+        let star_col = alpha_scale((255, 243, 176, 235), op);
+        fill_circle(pixmap, cx + 11.0 * s, cy - 9.5 * s, 2.0 * s, star_col);
+        fill_circle(pixmap, cx + 15.5 * s, cy - 2.5 * s, 1.35 * s, alpha_scale((225, 234, 255, 210), op));
+    }
+}
+
+/// Authentic Google Pixel Weather flat-layered geometric vector icons.
+fn draw_pixel_weather_icon(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    cond: WeatherCondition,
+    op: f32,
+) {
+    match cond {
+        WeatherCondition::ClearDay => {
+            fill_circle(pixmap, cx, cy, 17.8 * s, alpha_scale((255, 200, 56, 255), op));
+        }
+        WeatherCondition::ClearNight => {
+            draw_pixel_moon(pixmap, cx, cy, s, op);
+        }
+        WeatherCondition::PartlyCloudyDay => {
+            let sx = cx + 7.5 * s;
+            let sy = cy - 7.0 * s;
+            fill_circle(pixmap, sx, sy, 12.2 * s, alpha_scale((255, 200, 54, 255), op));
+            draw_pixel_cloud_shape(pixmap, cx - 2.2 * s, cy + 4.8 * s, s * 0.96, (242, 247, 255), (206, 220, 242), op);
+        }
+        WeatherCondition::PartlyCloudyNight => {
+            draw_pixel_moon(pixmap, cx + 6.5 * s, cy - 6.8 * s, s * 0.72, op);
+            draw_pixel_cloud_shape(pixmap, cx - 2.2 * s, cy + 5.0 * s, s * 0.96, (226, 234, 250), (186, 198, 224), op);
+        }
+        WeatherCondition::Cloudy => {
+            draw_pixel_cloud_shape(pixmap, cx + 5.8 * s, cy - 4.2 * s, s * 0.76, (176, 194, 218), (146, 166, 194), op);
+            draw_pixel_cloud_shape(pixmap, cx - 2.5 * s, cy + 3.2 * s, s * 0.98, (236, 242, 252), (198, 212, 232), op);
+        }
+        WeatherCondition::Fog => {
+            draw_pixel_cloud_shape(pixmap, cx, cy - 2.0 * s, s * 0.90, (224, 233, 246), (188, 202, 222), op);
+            let mist = alpha_scale((208, 222, 242, 210), op);
+            fill_round_rect(pixmap, cx - 14.0 * s, cy + 12.2 * s, 22.0 * s, 3.0 * s, 1.5 * s, mist);
+            fill_round_rect(pixmap, cx - 8.0 * s, cy + 16.8 * s, 22.0 * s, 3.0 * s, 1.5 * s, alpha_scale((192, 208, 232, 170), op));
+        }
+        WeatherCondition::Drizzle | WeatherCondition::Rain | WeatherCondition::HeavyRain => {
+            draw_pixel_cloud_shape(pixmap, cx, cy - 4.5 * s, s * 0.95, (216, 228, 244), (176, 194, 218), op);
+            let drop_col = alpha_scale((100, 198, 255, 248), op);
+            let drop_w = (2.8 * s).max(1.3);
+            let offsets: &[f32] = match cond {
+                WeatherCondition::Drizzle => &[-6.0, 4.5],
+                WeatherCondition::Rain => &[-9.0, 0.0, 9.0],
+                _ => &[-11.5, -4.0, 3.8, 11.2],
+            };
+            for (i, dx) in offsets.iter().enumerate() {
+                let extra_y = if i % 2 == 1 { 2.6 * s } else { 0.0 };
+                let x0 = cx + dx * s;
+                let y0 = cy + 11.2 * s + extra_y;
+                draw_line(pixmap, x0, y0, x0 - 2.6 * s, y0 + 6.2 * s, drop_w, drop_col);
+            }
+        }
+        WeatherCondition::Storm => {
+            draw_pixel_cloud_shape(pixmap, cx, cy - 5.2 * s, s * 0.96, (192, 206, 228), (150, 168, 196), op);
+            // Pixel Weather bold golden lightning bolt
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + 1.2 * s, cy + 6.5 * s);
+            pb.line_to(cx - 4.5 * s, cy + 15.0 * s);
+            pb.line_to(cx + 0.4 * s, cy + 15.0 * s);
+            pb.line_to(cx - 2.2 * s, cy + 22.2 * s);
+            pb.line_to(cx + 5.6 * s, cy + 12.6 * s);
+            pb.line_to(cx + 0.8 * s, cy + 12.6 * s);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                let bolt = alpha_scale((255, 214, 74, 255), op);
+                let paint = paint_rgba(bolt.0, bolt.1, bolt.2, bolt.3);
+                pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let drop_col = alpha_scale((100, 198, 255, 235), op);
+            let dw = (2.4 * s).max(1.2);
+            draw_line(pixmap, cx - 10.2 * s, cy + 11.2 * s, cx - 12.4 * s, cy + 16.5 * s, dw, drop_col);
+            draw_line(pixmap, cx + 10.6 * s, cy + 11.8 * s, cx + 8.4 * s, cy + 17.0 * s, dw, drop_col);
+        }
+        WeatherCondition::Snow => {
+            draw_pixel_cloud_shape(pixmap, cx, cy - 4.5 * s, s * 0.95, (232, 240, 252), (194, 210, 232), op);
+            let fl = alpha_scale((216, 242, 255, 248), op);
+            let fr = (2.4 * s).max(1.2);
+            fill_circle(pixmap, cx - 8.5 * s, cy + 13.8 * s, fr, fl);
+            fill_circle(pixmap, cx, cy + 17.2 * s, fr, fl);
+            fill_circle(pixmap, cx + 8.5 * s, cy + 13.8 * s, fr, fl);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_pixel_weather_card(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    hitmap: &mut UiHitMap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    m3: &M3Palette,
+    gt: &M3GlassTokens,
+    op: f32,
+) {
+    let en = is_english(&ctx.app_state.language);
+    let weather = &ctx.weather;
+
+    // Flat Material 3 Expressive tonal surface matching the active theme (opaque in M3, pure transparent in M3 Glass)
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
+
+    let px = x + 14.0;
+    let pw = (w - 28.0).max(120.0);
+
+    // 1. TOP ROW: Location Pill (left) + High/Low Chip & Refresh Circle Button (right)
+    let top_cy = y + 21.0;
+    let ref_sz = 22.0f32;
+    let ref_r = HitRect::new(px + pw - ref_sz, top_cy - ref_sz * 0.5, ref_sz, ref_sz);
+    let ref_hov = ref_r.contains(ctx.hover_x, ctx.hover_y);
+    let (ref_bg, ref_a) = if ref_hov {
+        (m3.surface_highest, gt.surface_highest_a)
+    } else {
+        (m3.surface, gt.surface_a)
+    };
+    fill_m3_surface_rect(
+        pixmap,
+        ref_r.x,
+        ref_r.y,
+        ref_r.w,
+        ref_r.h,
+        ref_sz * 0.5,
+        ref_bg,
+        ref_a,
+        op,
+        gt.card_bg,
+    );
+    draw_refresh_icon(
+        pixmap,
+        ref_r.x + ref_sz * 0.5,
+        top_cy,
+        alpha_scale(
+            rgba_u8(if ref_hov { m3.on_surface } else { m3.on_surface_variant }, 250),
+            op,
+        ),
+    );
+    hitmap.push(ref_r, UiAction::WeatherRefresh);
+
+    // High / Low pill next to refresh button when weather is loaded
+    let mut right_edge = ref_r.x - 6.0;
+    if weather.fetched_ok {
+        let hi_txt = format!("{:.0}°", weather.temp_max_c.round());
+        let lo_txt = format!("{:.0}°", weather.temp_min_c.round());
+        let hi_w = fonts.measure_width(&hi_txt, 10.4, true);
+        let lo_w = fonts.measure_width(&lo_txt, 10.4, true);
+        let hl_w = 10.0 + 7.0 + hi_w + 8.0 + 7.0 + lo_w + 10.0;
+        let hl_x = right_edge - hl_w;
+        fill_m3_surface_rect(
+            pixmap,
+            hl_x,
+            top_cy - 10.5,
+            hl_w,
+            21.0,
+            10.5,
+            m3.surface,
+            gt.surface_a,
+            op,
+            gt.card_bg,
+        );
+        let mut cx_hl = hl_x + 10.0;
+        draw_mini_temp_arrow(
+            pixmap,
+            cx_hl + 2.0,
+            top_cy,
+            true,
+            alpha_scale(rgba_u8(m3.primary, 250), op),
+        );
+        cx_hl += 7.0;
+        fonts.draw_text_centered_y(
+            pixmap,
+            cx_hl,
+            top_cy,
+            &hi_txt,
+            10.4,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 250), op),
+            None,
+        );
+        cx_hl += hi_w + 8.0;
+        draw_mini_temp_arrow(
+            pixmap,
+            cx_hl + 2.0,
+            top_cy,
+            false,
+            alpha_scale(rgba_u8(m3.tertiary, 250), op),
+        );
+        cx_hl += 7.0;
+        fonts.draw_text_centered_y(
+            pixmap,
+            cx_hl,
+            top_cy,
+            &lo_txt,
+            10.4,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 245), op),
+            None,
+        );
+        right_edge = hl_x - 6.0;
+    }
+
+    // Location chip (city name from selected region)
+    let city_avail = (right_edge - px - 29.0).max(52.0);
+    let city_disp = fonts.truncate_to_width(&weather.city, 11.0, true, city_avail);
+    let city_tw = fonts.measure_width(&city_disp, 11.0, true);
+    let loc_w = (city_tw + 29.0).min(right_edge - px);
+    fill_m3_surface_rect(
+        pixmap,
+        px,
+        top_cy - 10.5,
+        loc_w,
+        21.0,
+        10.5,
+        m3.surface,
+        gt.surface_a,
+        op,
+        gt.card_bg,
+    );
+    draw_map_pin_icon(
+        pixmap,
+        px + 11.0,
+        top_cy,
+        alpha_scale(rgba_u8(m3.primary, 250), op),
+        alpha_scale(rgba_u8(m3.surface, 255), op),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        px + 19.0,
+        top_cy,
+        &city_disp,
+        11.0,
+        true,
+        alpha_scale(rgba_u8(m3.on_surface, 252), op),
+        Some(city_avail),
+    );
+
+    // 2. HERO WEATHER ROW: Big Pixel Weather Icon + Giant Temperature + Condition & Details
+    let hero_cy = y + 69.0;
+    draw_pixel_weather_icon(pixmap, px + 26.0, hero_cy, 0.96, weather.condition, op);
+
+    let temp_x = px + 60.0;
+    let temp_txt = if weather.fetched_ok {
+        format!("{:.0}°", weather.temp_c.round())
+    } else {
+        "--°".to_string()
+    };
+    let temp_w = fonts.draw_text_centered_y(
+        pixmap,
+        temp_x,
+        hero_cy + 1.0,
+        &temp_txt,
+        36.0,
+        true,
+        alpha_scale(
+            rgba_u8(m3.on_surface, if weather.fetched_ok { 255 } else { 180 }),
+            op,
+        ),
+        None,
+    );
+
+    let info_x = temp_x + temp_w + 12.0;
+    let info_w = (px + pw - info_x).max(60.0);
+    let cond_txt = if weather.fetched_ok {
+        weather.condition_label(en)
+    } else if weather.loading {
+        if en { "Updating weather..." } else { "Memuat cuaca..." }
+    } else if en {
+        "Weather offline"
+    } else {
+        "Cuaca offline"
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        info_x,
+        hero_cy - 13.0,
+        cond_txt,
+        13.6,
+        true,
+        alpha_scale(rgba_u8(m3.on_surface, 255), op),
+        Some(info_w),
+    );
+
+    let meta_line1 = if weather.fetched_ok {
+        if en {
+            format!(
+                "Feels {:.0}° • {}% • {:.0} km/h",
+                weather.feels_like_c.round(),
+                weather.humidity_pct,
+                weather.wind_kmh.round()
+            )
+        } else {
+            format!(
+                "Terasa {:.0}° • {}% • {:.0} km/j",
+                weather.feels_like_c.round(),
+                weather.humidity_pct,
+                weather.wind_kmh.round()
+            )
+        }
+    } else if weather.loading {
+        if en {
+            "Syncing local forecast".to_string()
+        } else {
+            "Menyinkronkan prakiraan lokal".to_string()
+        }
+    } else if en {
+        "Tap refresh to retry".to_string()
+    } else {
+        "Ketuk muat ulang untuk coba lagi".to_string()
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        info_x,
+        hero_cy + 4.5,
+        &meta_line1,
+        10.6,
+        false,
+        alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
+        Some(info_w),
+    );
+
+    let meta_line2 = if weather.fetched_ok {
+        if weather.rain_prob_pct > 0 {
+            if en {
+                format!("Rain chance {}%", weather.rain_prob_pct)
+            } else {
+                format!("Peluang hujan {}%", weather.rain_prob_pct)
+            }
+        } else if !weather.last_updated_hm.is_empty() {
+            if en {
+                format!("Pixel Weather • {}", weather.last_updated_hm)
+            } else {
+                format!("Cuaca Lokal • {}", weather.last_updated_hm)
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    if !meta_line2.is_empty() {
+        fonts.draw_text_centered_y(
+            pixmap,
+            info_x,
+            hero_cy + 19.0,
+            &meta_line2,
+            10.0,
+            false,
+            alpha_scale(rgba_u8(m3.primary, 225), op),
+            Some(info_w),
+        );
+    }
+
+    // 3. BOTTOM ROW: 4 Flat Material 3 Pixel Weather Hourly Forecast Capsules
+    let row_y = y + h - 54.0;
+    let row_h = 43.0;
+    if weather.fetched_ok && !weather.hourly.is_empty() {
+        let count = weather.hourly.len().min(4);
+        let c_gap = 6.0;
+        let cw = (pw - c_gap * (count as f32 - 1.0)) / count as f32;
+        for (i, item) in weather.hourly.iter().take(count).enumerate() {
+            let cx_box = px + i as f32 * (cw + c_gap);
+            fill_m3_surface_rect(
+                pixmap,
+                cx_box,
+                row_y,
+                cw,
+                row_h,
+                13.5,
+                m3.surface,
+                gt.surface_a,
+                op,
+                gt.card_bg,
+            );
+            let hw = fonts.measure_width(&item.hour_label, 9.5, true);
+            fonts.draw_text_centered_y(
+                pixmap,
+                cx_box + (cw - hw) * 0.5,
+                row_y + 11.5,
+                &item.hour_label,
+                9.5,
+                true,
+                alpha_scale(rgba_u8(m3.on_surface_variant, 232), op),
+                None,
+            );
+            let t_str = format!("{:.0}°", item.temp_c.round());
+            let tw = fonts.measure_width(&t_str, 12.2, true);
+            let icon_space = 15.0;
+            let content_w = icon_space + 4.0 + tw;
+            let start_x = cx_box + (cw - content_w) * 0.5;
+            draw_pixel_weather_icon(
+                pixmap,
+                start_x + icon_space * 0.5,
+                row_y + 29.0,
+                0.33,
+                item.condition,
+                op,
+            );
+            fonts.draw_text_centered_y(
+                pixmap,
+                start_x + icon_space + 4.0,
+                row_y + 29.5,
+                &t_str,
+                12.2,
+                true,
+                alpha_scale(rgba_u8(m3.on_surface, 255), op),
+                None,
+            );
+        }
+    } else {
+        // Clean flat Material 3 placeholder capsule while loading or offline
+        fill_m3_surface_rect(
+            pixmap,
+            px,
+            row_y,
+            pw,
+            row_h,
+            13.5,
+            m3.surface,
+            gt.surface_a,
+            op,
+            gt.card_bg,
+        );
+        let hint = if weather.loading {
+            if en {
+                "Fetching hourly forecast via Open-Meteo..."
+            } else {
+                "Mengambil prakiraan per jam..."
+            }
+        } else if en {
+            "Play Spotify, Chrome, or VLC to auto-switch to Media"
+        } else {
+            "Putar Spotify, Chrome, atau VLC untuk otomatis ke Media"
+        };
+        let hw = fonts.measure_width(hint, 10.6, false);
+        fonts.draw_text_centered_y(
+            pixmap,
+            px + ((pw - hw) * 0.5).max(10.0),
+            row_y + row_h * 0.5,
+            hint,
+            10.6,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 235), op),
+            Some(pw - 20.0),
+        );
+    }
+}
+
+/// Right Column Material 3 Expressive Bento Card: CPU & RAM Arc Gauges + Interactive Volume Slider
+/// (+ Compact Mini Pixel Weather Glance when Lyrics expand the panel height).
+#[allow(clippy::too_many_arguments)]
+fn draw_m3_telemetry_card(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    hitmap: &mut UiHitMap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    m3: &M3Palette,
+    gt: &M3GlassTokens,
+    op: f32,
+) {
+    let en = is_english(&ctx.app_state.language);
+    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
+
+    let ix = x + 10.0;
+    let iw = (w - 20.0).max(80.0);
+    let tile_y = y + 10.0;
+    let tile_gap = 8.0;
+    let tile_w = (iw - tile_gap) * 0.5;
+    let tile_h = 80.0;
+
+    let m = &ctx.cached_metrics;
+    let cpu_pct = m.cpu_usage.clamp(0.0, 100.0);
+    let ram_pct = m.ram_usage.clamp(0.0, 100.0);
+
+    // 1. CPU & RAM Material 3 Expressive Arc-Gauge Squircle Tiles
+    let tiles = [
+        (
+            ix,
+            cpu_pct / 100.0,
+            format!("{:.0}%", cpu_pct),
+            "CPU".to_string(),
+            m3.primary,
+        ),
+        (
+            ix + tile_w + tile_gap,
+            ram_pct / 100.0,
+            format!("{:.0}%", ram_pct),
+            format!("RAM {:.1}G", m.ram_used_gb),
+            m3.tertiary,
+        ),
+    ];
+
+    for (tx, frac, val_txt, lbl_txt, acc_rgb) in tiles {
+        fill_m3_surface_rect(
+            pixmap,
+            tx,
+            tile_y,
+            tile_w,
+            tile_h,
+            15.0,
+            m3.surface,
+            gt.surface_a,
+            op,
+            gt.card_bg,
+        );
+        let g_cx = tx + tile_w * 0.5;
+        let g_cy = tile_y + 34.5;
+        draw_m3_arc_gauge(
+            pixmap,
+            g_cx,
+            g_cy,
+            20.5,
+            4.8,
+            frac,
+            acc_rgb,
+            m3.surface_highest,
+            op,
+        );
+        let vw = fonts.measure_width(&val_txt, 12.6, true);
+        fonts.draw_text_centered_y(
+            pixmap,
+            g_cx - vw * 0.5,
+            g_cy + 1.0,
+            &val_txt,
+            12.6,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 255), op),
+            None,
+        );
+        let lw = fonts.measure_width(&lbl_txt, 9.4, true);
+        fonts.draw_text_centered_y(
+            pixmap,
+            g_cx - lw * 0.5,
+            tile_y + tile_h - 12.5,
+            &lbl_txt,
+            9.4,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
+            Some(tile_w - 8.0),
+        );
+    }
+
+    // 2. Interactive Material 3 Expressive Volume Control Card
+    let vol_y = tile_y + tile_h + 8.0;
+    let vol_h = 54.0;
+    fill_m3_surface_rect(
+        pixmap,
+        ix,
+        vol_y,
+        iw,
+        vol_h,
+        15.0,
+        m3.surface,
+        gt.surface_a,
+        op,
+        gt.card_bg,
+    );
+
+    let vol_muted = ctx.cur_volume_muted || ctx.cur_volume_pct == 0;
+    let vol_frac = if vol_muted {
+        0.0
+    } else {
+        (ctx.disp_volume_pct as f32 / 100.0).clamp(0.0, 1.0)
+    };
+    let (v_acc, v_badge_bg, v_badge_fg) = if vol_muted {
+        (m3.error, m3.error_container, m3.on_error_container)
+    } else {
+        (m3.primary, m3.primary_container, m3.on_primary_container)
+    };
+
+    let row1_cy = vol_y + 16.5;
+    let mute_sz = 21.0;
+    let mute_r = HitRect::new(ix + 9.0, row1_cy - mute_sz * 0.5, mute_sz, mute_sz);
+    let mute_hov = mute_r.contains(ctx.hover_x, ctx.hover_y);
+    let mute_fill = if mute_hov {
+        blend_rgb(v_badge_bg, m3.on_surface, 0.12)
+    } else {
+        v_badge_bg
+    };
+    fill_round_rect(
+        pixmap,
+        mute_r.x,
+        mute_r.y,
+        mute_r.w,
+        mute_r.h,
+        7.5,
+        alpha_scale(rgba_u8(mute_fill, gt.container_a), op),
+    );
+    draw_mini_speaker_icon(
+        pixmap,
+        mute_r.x + mute_sz * 0.5,
+        row1_cy,
+        vol_muted,
+        alpha_scale(rgba_u8(v_badge_fg, 255), op),
+    );
+    hitmap.push(mute_r, UiAction::VolMute);
+
+    let vol_lbl = if vol_muted {
+        if en { "Muted" } else { "Bisu" }
+    } else {
+        "Volume"
+    };
+    fonts.draw_text_centered_y(
+        pixmap,
+        mute_r.x + mute_sz + 7.0,
+        row1_cy,
+        vol_lbl,
+        10.6,
+        true,
+        alpha_scale(
+            rgba_u8(if vol_muted { m3.error } else { m3.on_surface }, 248),
+            op,
+        ),
+        None,
+    );
+
+    let vol_pct_txt = if vol_muted {
+        "0%".to_string()
+    } else {
+        format!("{}%", ctx.disp_volume_pct.round() as u32)
+    };
+    let vpw = fonts.measure_width(&vol_pct_txt, 11.0, true);
+    fonts.draw_text_centered_y(
+        pixmap,
+        ix + iw - 10.0 - vpw,
+        row1_cy,
+        &vol_pct_txt,
+        11.0,
+        true,
+        alpha_scale(rgba_u8(v_acc, 255), op),
+        None,
+    );
+
+    // Authentic M3 Expressive Thick Volume Slider with gap, vertical pill handle & stop dot
+    let sl_x = ix + 10.0;
+    let sl_w = iw - 20.0;
+    let sl_cy = vol_y + 39.5;
+    let track_h = if ctx.vol_osd_dragging { 9.5 } else { 7.8 };
+    let thumb_w = if ctx.vol_osd_dragging { 4.6 } else { 3.8 };
+    let thumb_h = if ctx.vol_osd_dragging { 17.5 } else { 15.0 };
+    let s_gap = 4.2f32;
+
+    let vhit = HitRect::new(sl_x, sl_cy - 12.0, sl_w, 24.0);
+    hitmap.vol_bar = vhit;
+    hitmap.push(vhit, UiAction::VolBar);
+
+    let thumb_x = (sl_x + sl_w * vol_frac).clamp(sl_x + thumb_w * 0.5, sl_x + sl_w - thumb_w * 0.5);
+    let act_w = (thumb_x - thumb_w * 0.5 - s_gap - sl_x).max(0.0);
+    if act_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            sl_x,
+            sl_cy - track_h * 0.5,
+            act_w,
+            track_h,
+            (r_out, 2.5, 2.5, r_out),
+            alpha_scale(rgba_u8(v_acc, 255), op),
+        );
+    }
+    let inact_x = thumb_x + thumb_w * 0.5 + s_gap;
+    let inact_w = (sl_x + sl_w - inact_x).max(0.0);
+    if inact_w > 2.0 {
+        let r_out = track_h * 0.5;
+        fill_round_rect_corners(
+            pixmap,
+            inact_x,
+            sl_cy - track_h * 0.5,
+            inact_w,
+            track_h,
+            (2.5, r_out, r_out, 2.5),
+            alpha_scale(rgba_u8(m3.surface_highest, gt.surface_highest_a), op),
+        );
+    }
+    if vol_frac < 0.95 {
+        fill_circle(
+            pixmap,
+            sl_x + sl_w - track_h * 0.5,
+            sl_cy,
+            1.7,
+            alpha_scale(rgba_u8(v_acc, 210), op),
+        );
+    }
+    fill_round_rect(
+        pixmap,
+        thumb_x - thumb_w * 0.5,
+        sl_cy - thumb_h * 0.5,
+        thumb_w,
+        thumb_h,
+        thumb_w * 0.5,
+        alpha_scale(rgba_u8(v_acc, 255), op),
+    );
+
+    // 3. Bonus Compact Flat Pixel Weather Glance Chip when Lyrics expand the panel height
+    let extra_y = vol_y + vol_h + 8.0;
+    let extra_h = y + h - extra_y - 10.0;
+    if extra_h >= 40.0 {
+        let weather = &ctx.weather;
+        fill_m3_surface_rect(
+            pixmap,
+            ix,
+            extra_y,
+            iw,
+            extra_h,
+            15.0,
+            m3.surface,
+            gt.surface_a,
+            op,
+            gt.card_bg,
+        );
+        let wcy = extra_y + extra_h * 0.5;
+        draw_pixel_weather_icon(pixmap, ix + 22.0, wcy, 0.48, weather.condition, op);
+        let t_str = if weather.fetched_ok {
+            format!("{:.0}°", weather.temp_c.round())
+        } else {
+            "--°".to_string()
+        };
+        let tw = fonts.draw_text_centered_y(
+            pixmap,
+            ix + 40.0,
+            wcy - 7.0,
+            &t_str,
+            14.2,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 255), op),
+            None,
+        );
+        let cond_w = (iw - 46.0 - tw - 6.0).max(36.0);
+        let cond_lbl = if weather.fetched_ok {
+            weather.condition_label(en)
+        } else if en {
+            "Weather"
+        } else {
+            "Cuaca"
+        };
+        fonts.draw_text_centered_y(
+            pixmap,
+            ix + 40.0 + tw + 6.0,
+            wcy - 6.5,
+            cond_lbl,
+            10.2,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 240), op),
+            Some(cond_w),
+        );
+        let sub_city = if weather.fetched_ok {
+            format!("{} • {:.0}°/{:.0}°", weather.city, weather.temp_max_c.round(), weather.temp_min_c.round())
+        } else {
+            weather.city.clone()
+        };
+        fonts.draw_text_centered_y(
+            pixmap,
+            ix + 40.0,
+            wcy + 9.0,
+            &sub_city,
+            9.8,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 232), op),
+            Some(iw - 48.0),
+        );
+        hitmap.push(HitRect::new(ix, extra_y, iw, extra_h), UiAction::WeatherRefresh);
+    }
+}
+
+/// Renders a crisp full-bleed cover-cropped album artwork inside a rounded rectangle
+/// with a flat uniform dark scrim (zero gradients) for the Google Pixel Media Player card.
+#[allow(clippy::too_many_arguments)]
+fn draw_pixel_cover_backdrop(
+    pixmap: &mut Pixmap,
+    art: &AlbumArt,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    scrim_darkness: f32,
+    card_alpha: u8,
+    op: f32,
+) {
+    let op = op.clamp(0.0, 1.0);
+    if op <= 0.01 || art.cover_w == 0 || art.cover_h == 0 || art.cover_rgba.is_empty() {
+        return;
+    }
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = x.floor().max(0.0) as i32;
+    let y0 = y.floor().max(0.0) as i32;
+    let x1 = (x + w).ceil().min(pw as f32) as i32;
+    let y1 = (y + h).ceil().min(ph as f32) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let cw = art.cover_w as f32;
+    let ch = art.cover_h as f32;
+    // object-fit: cover scale
+    let scale = (w / cw).max(h / ch);
+    let inv_scale = 1.0 / scale.max(1e-4);
+    let src_vis_w = w * inv_scale;
+    let src_vis_h = h * inv_scale;
+    let src_ox = (cw - src_vis_w) * 0.5;
+    let src_oy = (ch - src_vis_h) * 0.5;
+
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let cx_box = x + half_w;
+    let cy_box = y + half_h;
+    let max_sx = (art.cover_w - 1) as i32;
+    let max_sy = (art.cover_h - 1) as i32;
+    let cw_usize = art.cover_w as usize;
+
+    let keep = 1.0 - scrim_darkness.clamp(0.0, 0.92);
+    let base_a = (card_alpha as f32 / 255.0) * op;
+    let src = &art.cover_rgba;
+    let dst = pixmap.data_mut();
+
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let sy_f = (src_oy + (fy - y) * inv_scale).clamp(0.0, max_sy as f32);
+        let sy0 = (sy_f.floor() as i32).clamp(0, max_sy);
+        let sy1 = (sy0 + 1).min(max_sy);
+        let ty = sy_f - sy0 as f32;
+        let ity = 1.0 - ty;
+
+        let d_row = (py * pw) as usize * 4;
+        let s_row0 = (sy0 as usize) * cw_usize * 4;
+        let s_row1 = (sy1 as usize) * cw_usize * 4;
+        let qy = (fy - cy_box).abs() - (half_h - r);
+
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let qx = (fx - cx_box).abs() - (half_w - r);
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let mask_a = (0.5 - dist).clamp(0.0, 1.0);
+            if mask_a <= 0.002 {
+                continue;
+            }
+
+            let sx_f = (src_ox + (fx - x) * inv_scale).clamp(0.0, max_sx as f32);
+            let sx0 = (sx_f.floor() as i32).clamp(0, max_sx);
+            let sx1 = (sx0 + 1).min(max_sx);
+            let tx = sx_f - sx0 as f32;
+            let itx = 1.0 - tx;
+
+            let i00 = s_row0 + (sx0 as usize) * 4;
+            let i10 = s_row0 + (sx1 as usize) * 4;
+            let i01 = s_row1 + (sx0 as usize) * 4;
+            let i11 = s_row1 + (sx1 as usize) * 4;
+
+            let w00 = itx * ity;
+            let w10 = tx * ity;
+            let w01 = itx * ty;
+            let w11 = tx * ty;
+
+            let sr = (src[i00] as f32 * w00
+                + src[i10] as f32 * w10
+                + src[i01] as f32 * w01
+                + src[i11] as f32 * w11)
+                * keep;
+            let sg = (src[i00 + 1] as f32 * w00
+                + src[i10 + 1] as f32 * w10
+                + src[i01 + 1] as f32 * w01
+                + src[i11 + 1] as f32 * w11)
+                * keep;
+            let sb = (src[i00 + 2] as f32 * w00
+                + src[i10 + 2] as f32 * w10
+                + src[i01 + 2] as f32 * w01
+                + src[i11 + 2] as f32 * w11)
+                * keep;
+
+            let sa = base_a * mask_a;
+            let inv = 1.0 - sa;
+            let di = d_row + (px as usize) * 4;
+            dst[di] = (sr * sa + dst[di] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+            dst[di + 1] = (sg * sa + dst[di + 1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+            dst[di + 2] = (sb * sa + dst[di + 2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+            dst[di + 3] = (sa * 255.0 + dst[di + 3] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Crisp minimal Cast / Audio Output icon for the Pixel top-right outlined pill.
+fn draw_pixel_cast_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: (u8, u8, u8, u8)) {
+    let paint = paint_rgba(col.0, col.1, col.2, col.3);
+    let st = Stroke {
+        width: 1.25,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    // Screen frame (open bottom-left for cast arcs)
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.4, cy - 1.2);
+    pb.line_to(cx - 5.4, cy - 3.6);
+    pb.line_to(cx + 5.4, cy - 3.6);
+    pb.line_to(cx + 5.4, cy + 3.8);
+    pb.line_to(cx + 0.8, cy + 3.8);
+    if let Some(p) = pb.finish() {
+        pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
+    }
+    // 2 Quarter-circle cast signal arcs + corner dot
+    fill_circle(pixmap, cx - 4.7, cy + 3.3, 1.0, col);
+    let mut ap = PathBuilder::new();
+    ap.move_to(cx - 5.2, cy + 1.0);
+    ap.quad_to(cx - 2.4, cy + 1.0, cx - 2.4, cy + 3.8);
+    ap.move_to(cx - 5.2, cy - 1.1);
+    ap.quad_to(cx - 0.3, cy - 1.1, cx - 0.3, cy + 3.8);
+    if let Some(p) = ap.finish() {
+        let st_arc = Stroke {
+            width: 1.15,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&p, &paint, &st_arc, Transform::identity(), None);
+    }
+}
+
+/// Google Pixel Media Player squiggly wavy seekbar (white wavy active line, vertical pill thumb, clean flat track).
+#[allow(clippy::too_many_arguments)]
+fn draw_pixel_wavy_seekbar(
+    pixmap: &mut Pixmap,
+    x: f32,
+    cy: f32,
+    w: f32,
+    frac: f32,
+    wave_amp_norm: f32,
+    wave_phase: f32,
+    dragging: bool,
+    active_col: (u8, u8, u8, u8),
+    track_col: (u8, u8, u8, u8),
+    op: f32,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let track_h = if dragging { 3.8 } else { 2.7 };
+    let thumb_w = if dragging { 4.6 } else { 3.8 };
+    let thumb_h = if dragging { 17.5 } else { 14.5 };
+    let gap = 3.5f32;
+
+    let knob_x = (x + w * frac).clamp(x + thumb_w * 0.5, x + w - thumb_w * 0.5);
+
+    // 1. Inactive right straight track (clean Pixel style)
+    let right_x = knob_x + thumb_w * 0.5 + gap;
+    let right_w = (x + w - right_x).max(0.0);
+    if right_w > 1.5 {
+        fill_round_rect(
+            pixmap,
+            right_x,
+            cy - track_h * 0.5,
+            right_w,
+            track_h,
+            track_h * 0.5,
+            alpha_scale(track_col, op),
+        );
+    }
+
+    // 2. Active left squiggly sine wave (when playing) or crisp straight line (when paused)
+    let active_end = (knob_x - thumb_w * 0.5 - gap).max(x);
+    let active_len = active_end - x;
+    if active_len > 1.5 {
+        let amp = wave_amp_norm.clamp(0.0, 1.0) * 2.55;
+        let col = alpha_scale(active_col, op);
+        if amp > 0.08 && active_len > 8.0 {
+            let mut pb = PathBuilder::new();
+            let wavelength = 20.0f32;
+            let k = (2.0 * PI) / wavelength;
+            let step = 3.0f32;
+            let steps = ((active_len / step).ceil() as usize).max(2);
+            for i in 0..=steps {
+                let t = (i as f32 / steps as f32).min(1.0);
+                let dx = t * active_len;
+                let env = (dx / 6.0).min(1.0).min(((active_len - dx) / 6.0).min(1.0));
+                let y = cy + (dx * k + wave_phase * 0.75).sin() * amp * env;
+                if i == 0 {
+                    pb.move_to(x + dx, y);
+                } else {
+                    pb.line_to(x + dx, y);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                let paint = paint_rgba(col.0, col.1, col.2, col.3);
+                let st = Stroke {
+                    width: track_h,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        } else {
+            fill_round_rect(
+                pixmap,
+                x,
+                cy - track_h * 0.5,
+                active_len,
+                track_h,
+                track_h * 0.5,
+                col,
+            );
+        }
+    }
+
+    // 3. Crisp vertical pill thumb
+    fill_round_rect(
+        pixmap,
+        knob_x - thumb_w * 0.5,
+        cy - thumb_h * 0.5,
+        thumb_w,
+        thumb_h,
+        thumb_w * 0.5,
+        alpha_scale(active_col, op),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_page_media(
     pixmap: &mut Pixmap,
@@ -3630,195 +5069,316 @@ fn draw_page_media(
     let m3 = ctx.active_m3_palette();
     let gt = M3GlassTokens::from_ctx_m3(ctx, &m3);
 
-    // Material 3 Expressive flat surface
-    fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
+    // Unified Material 3 Expressive 2-Column Bento Layout:
+    // Left  = Dynamic Hero Card (Flat Google Pixel Weather when idle <-> Google Pixel Full-Bleed Media Player when active)
+    // Right = Material 3 Expressive Hardware Telemetry (CPU/RAM Arc Gauges + Interactive Volume Slider)
+    let gap = 10.0;
+    let right_w = 204.0f32.min(w * 0.37);
+    let left_w = (w - right_w - gap).max(180.0);
 
-    let px = x + 15.0;
-    let py = y + 14.0;
-    let pw = (w - 30.0).max(80.0);
+    // Always draw Right M3 Telemetry & Volume Bento Card
+    draw_m3_telemetry_card(
+        pixmap,
+        fonts,
+        ctx,
+        hitmap,
+        x + left_w + gap,
+        y,
+        right_w,
+        h,
+        &m3,
+        &gt,
+        op,
+    );
 
-    // 58x58 Album Cover Squircle (real artwork when available, flat M3 tonal fallback otherwise)
-    let art_sz = 58.0;
+    // Dynamic Left Bento Card: Google Pixel Weather when no active player!
+    if !ctx.cached_media.has_player {
+        draw_m3_pixel_weather_card(pixmap, fonts, ctx, hitmap, x, y, left_w, h, &m3, &gt, op);
+        return;
+    }
+
+    // Active Media Player Card — Authentic Google Pixel Full-Bleed Artwork Style (Uniform Flat Scrim, Zero Gradients!)
+    let en = is_english(&ctx.app_state.language);
+    let has_lyrics = !ctx.cur_lyric.is_empty();
+    let has_art = ctx
+        .album_art
+        .as_ref()
+        .map(|a| a.cover_w > 0 && a.cover_h > 0 && !a.cover_rgba.is_empty())
+        .unwrap_or(false);
     if let Some(ref art) = ctx.album_art {
-        draw_album_art(pixmap, art, px, py, op);
+        if has_art {
+            draw_pixel_cover_backdrop(
+                pixmap,
+                art,
+                x,
+                y,
+                left_w,
+                h,
+                20.0,
+                if has_lyrics { 0.58 } else { 0.50 },
+                if gt.glass { 218 } else { 255 },
+                op,
+            );
+        } else {
+            fill_m3_surface_rect(
+                pixmap,
+                x,
+                y,
+                left_w,
+                h,
+                20.0,
+                m3.surface_low,
+                gt.surface_low_a,
+                op,
+                gt.shell_bg,
+            );
+        }
     } else {
-        fill_round_rect(
+        fill_m3_surface_rect(
             pixmap,
-            px,
-            py,
-            art_sz,
-            art_sz,
-            15.5,
-            alpha_scale(rgba_u8(m3.primary, 255), op),
-        );
-        draw_music_note_icon(
-            pixmap,
-            px + art_sz * 0.5,
-            py + art_sz * 0.5,
-            1.85,
-            alpha_scale(rgba_u8(m3.on_primary, 245), op),
+            x,
+            y,
+            left_w,
+            h,
+            20.0,
+            m3.surface_low,
+            gt.surface_low_a,
+            op,
+            gt.shell_bg,
         );
     }
 
-    // ArchiveTune / Material 3 Expressive Morphing Media Controls
+    let px = x + 16.0;
+    let pw = (left_w - 32.0).max(120.0);
+
+    let fg_primary = if has_art { (255, 255, 255) } else { m3.on_surface };
+    let fg_secondary = if has_art {
+        (232, 234, 240)
+    } else {
+        m3.on_surface_variant
+    };
+
+    // 1. TOP ROW: Clean Outlined Output/Source Pill (top-right)
+    let top_cy = y + if has_lyrics { 19.0 } else { 22.0 };
+
+    let src_lbl = if !ctx.cached_media.player_name.is_empty() {
+        ctx.cached_media.player_name.as_str()
+    } else {
+        ""
+    };
+    let pill_h = 22.0f32;
+    let chip_max_text = 86.0f32;
+    let src_tr = fonts.truncate_to_width(src_lbl, 9.8, true, chip_max_text);
+    let src_tw = if src_tr.is_empty() {
+        0.0
+    } else {
+        fonts.measure_width(&src_tr, 9.8, true)
+    };
+    let chip_w = if src_tr.is_empty() {
+        34.0
+    } else {
+        (26.0 + src_tw + 10.0).min(124.0)
+    };
+    let chip_x = px + pw - chip_w;
+    let chip_y = top_cy - pill_h * 0.5;
+    // Flat subtle dark fill + crisp Pixel white/on_surface capsule outline
+    fill_round_rect(
+        pixmap,
+        chip_x,
+        chip_y,
+        chip_w,
+        pill_h,
+        pill_h * 0.5,
+        alpha_scale(
+            if has_art {
+                (0, 0, 0, 56)
+            } else {
+                rgba_u8(m3.surface, gt.surface_a)
+            },
+            op,
+        ),
+    );
+    if let Some(outline_path) = rounded_rect_path(chip_x + 0.6, chip_y + 0.6, chip_w - 1.2, pill_h - 1.2, (pill_h - 1.2) * 0.5) {
+        let sc = alpha_scale(rgba_u8(fg_primary, if has_art { 215 } else { 145 }), op);
+        let paint = paint_rgba(sc.0, sc.1, sc.2, sc.3);
+        let st = Stroke {
+            width: 1.25,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&outline_path, &paint, &st, Transform::identity(), None);
+    }
+    if src_tr.is_empty() {
+        draw_pixel_cast_icon(
+            pixmap,
+            chip_x + chip_w * 0.5,
+            top_cy,
+            alpha_scale(rgba_u8(fg_primary, 242), op),
+        );
+    } else {
+        draw_pixel_cast_icon(
+            pixmap,
+            chip_x + 14.0,
+            top_cy,
+            alpha_scale(rgba_u8(fg_primary, 242), op),
+        );
+        fonts.draw_text_centered_y(
+            pixmap,
+            chip_x + 24.0,
+            top_cy,
+            &src_tr,
+            9.8,
+            true,
+            alpha_scale(rgba_u8(fg_primary, 242), op),
+            Some(chip_w - 32.0),
+        );
+    }
+
+    // 2. MIDDLE ROW: Track Title & Artist (left) + Large Expressive Pixel Squircle Play/Pause Button (right)
+    let mid_cy = if has_lyrics { y + 61.0 } else { y + 79.0 };
     let morph = ctx.play_morph.clamp(0.0, 1.0);
-    let play_w = 35.0 + 7.0 * morph; // 35px circle (paused) -> 42px expressive squircle (playing)
-    let play_h = 35.0;
-    let play_r = 17.5 - 6.0 * morph; // 17.5px circle -> 11.5px squircle
-    let side_sz = 31.0;
-    let ctrl_gap = 5.0;
-    let ctrl_block_w = side_sz + ctrl_gap + play_w + ctrl_gap + side_sz;
-    let ctrl_x = px + pw - ctrl_block_w;
-    let ctrl_cy = py + art_sz * 0.5;
+    let play_h = if has_lyrics { 38.0 } else { 44.0 };
+    let play_w = (if has_lyrics { 38.0 } else { 44.0 }) + (if has_lyrics { 10.0 } else { 12.0 }) * morph;
+    let play_r = play_h * 0.5 - (if has_lyrics { 6.5 } else { 7.5 }) * morph;
+    let play_rect = HitRect::new(px + pw - play_w, mid_cy - play_h * 0.5, play_w, play_h);
+    let play_hov = play_rect.contains(ctx.hover_x, ctx.hover_y);
 
-    let prev_r = HitRect::new(ctrl_x, ctrl_cy - side_sz * 0.5, side_sz, side_sz);
-    let play_r_rect = HitRect::new(
-        prev_r.x + side_sz + ctrl_gap,
-        ctrl_cy - play_h * 0.5,
-        play_w,
-        play_h,
-    );
-    let next_r = HitRect::new(
-        play_r_rect.x + play_w + ctrl_gap,
-        ctrl_cy - side_sz * 0.5,
-        side_sz,
-        side_sz,
-    );
-
-    let prev_bg = if prev_r.contains(ctx.hover_x, ctx.hover_y) {
-        blend_rgb(m3.secondary_container, m3.on_surface, 0.11)
-    } else {
-        m3.secondary_container
-    };
-    let next_bg = if next_r.contains(ctx.hover_x, ctx.hover_y) {
-        blend_rgb(m3.secondary_container, m3.on_surface, 0.11)
-    } else {
-        m3.secondary_container
-    };
-    let play_base = if ctx.cached_media.playing {
+    let play_base = if has_art {
+        if ctx.cached_media.playing {
+            blend_rgb(m3.primary, (240, 242, 246), 0.45)
+        } else {
+            (236, 238, 244)
+        }
+    } else if ctx.cached_media.playing {
         m3.primary
     } else {
         m3.primary_container
     };
-    let play_fg = if ctx.cached_media.playing {
+    let play_fg = if has_art {
+        (18, 18, 22)
+    } else if ctx.cached_media.playing {
         m3.on_primary
     } else {
         m3.on_primary_container
     };
-    let play_bg = if play_r_rect.contains(ctx.hover_x, ctx.hover_y) {
-        blend_rgb(play_base, m3.on_surface, 0.12)
+    let play_bg = if play_hov {
+        blend_rgb(play_base, (255, 255, 255), 0.14)
     } else {
         play_base
     };
 
-    // Expressive Connected-Cap Pill/Squircle Buttons
-    fill_round_rect_corners(
-        pixmap,
-        prev_r.x,
-        prev_r.y,
-        prev_r.w,
-        prev_r.h,
-        (15.5, 9.0, 9.0, 15.5),
-        alpha_scale(rgba_u8(prev_bg, 255), op),
-    );
     fill_round_rect(
         pixmap,
-        play_r_rect.x,
-        play_r_rect.y,
-        play_r_rect.w,
-        play_r_rect.h,
+        play_rect.x,
+        play_rect.y,
+        play_rect.w,
+        play_rect.h,
         play_r,
         alpha_scale(rgba_u8(play_bg, 255), op),
-    );
-    fill_round_rect_corners(
-        pixmap,
-        next_r.x,
-        next_r.y,
-        next_r.w,
-        next_r.h,
-        (9.0, 15.5, 15.5, 9.0),
-        alpha_scale(rgba_u8(next_bg, 255), op),
-    );
-
-    draw_prev_icon(
-        pixmap,
-        prev_r.x + side_sz * 0.5,
-        ctrl_cy,
-        10.5,
-        alpha_scale(rgba_u8(m3.on_secondary_container, 250), op),
     );
     if ctx.cached_media.playing {
         draw_pause_icon(
             pixmap,
-            play_r_rect.x + play_w * 0.5,
-            ctrl_cy,
-            11.8,
+            play_rect.x + play_w * 0.5,
+            mid_cy,
+            if has_lyrics { 12.5 } else { 14.0 },
             alpha_scale(rgba_u8(play_fg, 255), op),
         );
     } else {
         draw_play_icon(
             pixmap,
-            play_r_rect.x + play_w * 0.5 + 1.0,
-            ctrl_cy,
-            11.8,
+            play_rect.x + play_w * 0.5 + 1.2,
+            mid_cy,
+            if has_lyrics { 12.5 } else { 14.0 },
             alpha_scale(rgba_u8(play_fg, 255), op),
+        );
+    }
+    hitmap.push(play_rect, UiAction::MediaPlayPause);
+
+    let title_disp = display_media_title(&ctx.cached_media.title, en);
+    let artist_disp = ctx.cached_media.artist.as_str();
+    let title_w = (play_rect.x - px - 14.0).max(72.0);
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        mid_cy - if has_lyrics { 9.5 } else { 10.5 },
+        title_disp,
+        if has_lyrics { 15.6 } else { 17.2 },
+        true,
+        alpha_scale(rgba_u8(fg_primary, 255), op),
+        Some(title_w),
+    );
+    fonts.draw_text_centered_y(
+        pixmap,
+        px,
+        mid_cy + if has_lyrics { 10.0 } else { 11.5 },
+        artist_disp,
+        if has_lyrics { 12.0 } else { 13.0 },
+        false,
+        alpha_scale(rgba_u8(fg_secondary, 232), op),
+        Some(title_w),
+    );
+
+    // 3. BOTTOM PIXEL TRANSPORT + SQUIGGLY SEEKBAR ROW: [|<]  ~~~~|──────  [>|]  1:34
+    let bar_cy = if has_lyrics { y + 104.0 } else { y + h - 25.0 };
+    let nav_sz = 26.0f32;
+    let prev_r = HitRect::new(px - 4.0, bar_cy - nav_sz * 0.5, nav_sz, nav_sz);
+    let prev_hov = prev_r.contains(ctx.hover_x, ctx.hover_y);
+    if prev_hov {
+        fill_circle(
+            pixmap,
+            prev_r.x + nav_sz * 0.5,
+            bar_cy,
+            nav_sz * 0.5,
+            alpha_scale(rgba_u8(fg_primary, 32), op),
+        );
+    }
+    draw_prev_icon(
+        pixmap,
+        prev_r.x + nav_sz * 0.5,
+        bar_cy,
+        11.2,
+        alpha_scale(rgba_u8(fg_primary, 248), op),
+    );
+    hitmap.push(prev_r, UiAction::MediaPrev);
+
+    let pos_sec = ctx.interp_pos_sec.max(0.0);
+    let len_sec = ctx.cached_media.length_secs as f64;
+    let time_txt = format_sec_short(pos_sec);
+    let time_w = fonts.measure_width(&time_txt, 10.6, true).max(26.0);
+    let time_x = px + pw - time_w;
+    fonts.draw_text_centered_y(
+        pixmap,
+        time_x,
+        bar_cy,
+        &time_txt,
+        10.6,
+        true,
+        alpha_scale(rgba_u8(fg_secondary, 228), op),
+        None,
+    );
+
+    let next_r = HitRect::new(time_x - 8.0 - nav_sz, bar_cy - nav_sz * 0.5, nav_sz, nav_sz);
+    let next_hov = next_r.contains(ctx.hover_x, ctx.hover_y);
+    if next_hov {
+        fill_circle(
+            pixmap,
+            next_r.x + nav_sz * 0.5,
+            bar_cy,
+            nav_sz * 0.5,
+            alpha_scale(rgba_u8(fg_primary, 32), op),
         );
     }
     draw_next_icon(
         pixmap,
-        next_r.x + side_sz * 0.5,
-        ctrl_cy,
-        10.5,
-        alpha_scale(rgba_u8(m3.on_secondary_container, 250), op),
+        next_r.x + nav_sz * 0.5,
+        bar_cy,
+        11.2,
+        alpha_scale(rgba_u8(fg_primary, 248), op),
     );
-
-    hitmap.push(prev_r, UiAction::MediaPrev);
-    hitmap.push(play_r_rect, UiAction::MediaPlayPause);
     hitmap.push(next_r, UiAction::MediaNext);
 
-    let en = is_english(&ctx.app_state.language);
-    let tx = px + art_sz + 14.0;
-    let tw = (ctrl_x - tx - 10.0).max(60.0);
-    let title_disp = if !ctx.cached_media.has_player {
-        if en { "No media playing" } else { "Tidak ada media diputar" }
-    } else {
-        display_media_title(&ctx.cached_media.title, en)
-    };
-    let artist_disp = if !ctx.cached_media.has_player {
-        if en {
-            "Play music in Spotify, Chrome, or VLC"
-        } else {
-            "Putar musik di Spotify, Chrome, atau VLC"
-        }
-    } else {
-        ctx.cached_media.artist.as_str()
-    };
-
-    fonts.draw_text_centered_y(
-        pixmap,
-        tx,
-        py + 19.5,
-        title_disp,
-        15.2,
-        true,
-        alpha_scale(rgba_u8(m3.on_surface, 255), op),
-        Some(tw),
-    );
-    fonts.draw_text_centered_y(
-        pixmap,
-        tx,
-        py + 39.5,
-        artist_disp,
-        12.2,
-        false,
-        alpha_scale(rgba_u8(m3.on_surface_variant, 242), op),
-        Some(tw),
-    );
-
-    // Signature ArchiveTune / PixelMusic Material 3 Expressive Wavy Seek Bar
-    let seek_cy = py + art_sz + 17.0;
-    let pos_sec = ctx.interp_pos_sec.max(0.0);
-    let len_sec = ctx.cached_media.length_secs as f64;
+    let seek_x = prev_r.x + nav_sz + 8.0;
+    let seek_w = (next_r.x - 8.0 - seek_x).max(40.0);
     let frac = if len_sec > 0.5 {
         (pos_sec / len_sec).clamp(0.0, 1.0) as f32
     } else if ctx.cached_media.playing {
@@ -3826,96 +5386,47 @@ fn draw_page_media(
     } else {
         0.0
     };
-    let seek_hit = HitRect::new(px, seek_cy - 11.0, pw, 22.0);
+    let seek_hit = HitRect::new(seek_x, bar_cy - 11.0, seek_w, 22.0);
     hitmap.seek_bar = seek_hit;
     hitmap.push(seek_hit, UiAction::MediaSeekBar);
 
-    draw_m3_wavy_seekbar(
+    let seek_active = if has_art {
+        (255, 255, 255, 250)
+    } else {
+        rgba_u8(m3.primary, 252)
+    };
+    let seek_track = if has_art {
+        (255, 255, 255, 92)
+    } else {
+        rgba_u8(m3.surface_highest, 255)
+    };
+    draw_pixel_wavy_seekbar(
         pixmap,
-        px,
-        seek_cy,
-        pw,
+        seek_x,
+        bar_cy,
+        seek_w,
         frac,
         ctx.seek_wave_amp,
         ctx.wave_phase as f32,
         ctx.media_seek_dragging,
-        &m3,
+        seek_active,
+        seek_track,
         op,
     );
 
-    // PixelMusic-style Tonal Duration Pills cleanly nested inside the Media card
-    let time_cy = seek_cy + 17.5;
-    if time_cy + 8.5 <= y + h - 3.0 {
-        let l_time = format_sec_short(pos_sec);
-        let r_time = if len_sec > 0.5 { format_sec_short(len_sec) } else { "0:00".to_string() };
-        let ltw = fonts.measure_width(&l_time, 10.2, true);
-        let rtw = fonts.measure_width(&r_time, 10.2, true);
-        let pill_h = 17.0f32;
-        let l_pill_w = ltw + 12.0;
-        let r_pill_w = rtw + 12.0;
-        let (l_bg, l_a, l_fg) = if ctx.media_seek_dragging {
-            (m3.primary_container, gt.container_a, m3.on_primary_container)
-        } else {
-            (m3.surface, gt.surface_a, m3.on_surface_variant)
-        };
-        fill_m3_surface_rect(
-            pixmap,
-            px,
-            time_cy - pill_h * 0.5,
-            l_pill_w,
-            pill_h,
-            pill_h * 0.5,
-            l_bg,
-            l_a,
-            op,
-            gt.card_bg,
-        );
-        fonts.draw_text_centered_y(
-            pixmap,
-            px + 6.0,
-            time_cy,
-            &l_time,
-            10.2,
-            true,
-            alpha_scale(rgba_u8(l_fg, 248), op),
-            None,
-        );
-
-        fill_m3_surface_rect(
-            pixmap,
-            px + pw - r_pill_w,
-            time_cy - pill_h * 0.5,
-            r_pill_w,
-            pill_h,
-            pill_h * 0.5,
-            m3.surface,
-            gt.surface_a,
-            op,
-            gt.card_bg,
-        );
-        fonts.draw_text_centered_y(
-            pixmap,
-            px + pw - r_pill_w + 6.0,
-            time_cy,
-            &r_time,
-            10.2,
-            true,
-            alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
-            None,
-        );
-    }
-
-    // 3-Line Bottom-to-Top Rolling Karaoke Lyrics (clean borderless inside the Media card)
-    if ctx.cur_lyric.is_empty() {
+    // 4. 3-Line Bottom-to-Top Rolling Karaoke Lyrics seamlessly over the uniform card backdrop
+    if !has_lyrics {
         return;
     }
 
-    let lyr_box_y = time_cy + 14.0;
-    let lyr_box_h = y + h - lyr_box_y - 8.0;
-    if lyr_box_h < 36.0 {
+    let lyr_band_y = bar_cy + 16.0;
+    let lyr_band_h = y + h - lyr_band_y;
+    if lyr_band_h < 40.0 {
         return;
     }
 
+    let lyr_box_y = lyr_band_y + 4.0;
+    let lyr_box_h = lyr_band_h - 8.0;
     let lyr_px = px;
     let lyr_pw = pw;
     let lyr_clip = HitRect::new(lyr_px, lyr_box_y, lyr_pw, lyr_box_h);
@@ -3927,11 +5438,14 @@ fn draw_page_media(
     let main_txt = ctx.cur_lyric.as_str();
     let next_txt = ctx.next_lyric.as_str();
 
-    let y_prev = lyr_box_y + 16.0;
-    let y_main = lyr_box_y + 42.5;
-    let y_next = lyr_box_y + 66.5;
-    let sub_sz = 12.0f32;
-    let active_max_sz = if main_txt.chars().count() > 48 { 14.5 } else { 17.2 };
+    let y_prev = lyr_box_y + 15.0;
+    let y_main = lyr_box_y + 40.5;
+    let y_next = lyr_box_y + 64.5;
+    let sub_sz = 11.4f32;
+    let active_max_sz = if main_txt.chars().count() > 34 { 13.8 } else { 15.6 };
+
+    let lyr_main_rgb = fg_primary;
+    let lyr_sub_rgb = fg_secondary;
 
     if t < 0.99 && !ctx.prev_prev_lyric.is_empty() && !ctx.cur_lyric.is_empty() {
         let y_out = y_prev - 18.0 * ease;
@@ -3944,20 +5458,20 @@ fn draw_page_media(
             &tr,
             sub_sz,
             true,
-            rgba_u8(m3.on_surface_variant, a),
+            rgba_u8(lyr_sub_rgb, a),
             Some(lyr_clip),
         );
     }
 
     if !prev_txt.is_empty() {
         let (yp, prev_sz, prev_col) = if !ctx.cur_lyric.is_empty() {
-            let from_sz = if prev_txt.chars().count() > 48 { 14.5 } else { 17.2 };
+            let from_sz = if prev_txt.chars().count() > 34 { 13.8 } else { 15.6 };
             let sz = from_sz + (sub_sz - from_sz) * ease;
-            let c = blend_rgb(m3.on_surface, m3.on_surface_variant, ease);
-            let a = (242.0 + (122.0 - 242.0) * ease) as u8;
+            let c = blend_rgb(lyr_main_rgb, lyr_sub_rgb, ease);
+            let a = (242.0 + (135.0 - 242.0) * ease) as u8;
             (y_main + (y_prev - y_main) * ease, sz, rgba_u8(c, a))
         } else {
-            (y_prev, sub_sz, rgba_u8(m3.on_surface_variant, 122))
+            (y_prev, sub_sz, rgba_u8(lyr_sub_rgb, 135))
         };
         let tr = fonts.truncate_to_width(prev_txt, prev_sz, true, lyr_pw);
         fonts.draw_text_clipped(pixmap, lyr_px, yp, &tr, prev_sz, true, alpha_scale(prev_col, op), Some(lyr_clip));
@@ -3981,9 +5495,9 @@ fn draw_page_media(
                 if active { 4.2 } else { 3.3 },
                 alpha_scale(
                     if active {
-                        rgba_u8(m3.primary, 248)
+                        rgba_u8(if has_art { (255, 255, 255) } else { m3.primary }, 248)
                     } else {
-                        rgba_u8(m3.on_surface_variant, 115)
+                        rgba_u8(lyr_sub_rgb, 120)
                     },
                     op,
                 ),
@@ -4013,9 +5527,9 @@ fn draw_page_media(
             let txt = &ctx.lyric_words[idx].text;
             if idx < ctx.active_word_idx {
                 let col = if lyric_style == "cinema_glow" {
-                    rgba_u8(m3.on_surface_variant, 170)
+                    rgba_u8(lyr_sub_rgb, 175)
                 } else {
-                    rgba_u8(m3.on_surface, 250)
+                    rgba_u8(lyr_main_rgb, 250)
                 };
                 fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale(col, op), Some(lyr_clip));
             } else if idx == ctx.active_word_idx {
@@ -4047,7 +5561,7 @@ fn draw_page_media(
                     txt,
                     main_sz,
                     true,
-                    alpha_scale(rgba_u8(m3.on_surface_variant, 170), op),
+                    alpha_scale(rgba_u8(lyr_sub_rgb, 170), op),
                     Some(lyr_clip),
                 );
                 let fw = if lyric_style == "cinema_glow" {
@@ -4061,7 +5575,9 @@ fn draw_page_media(
                     (wx + fw).min(lyr_clip.x + lyr_clip.w) - wx.max(lyr_clip.x),
                     lyr_clip.h,
                 );
-                let hi_fg = if lyric_style == "cinema_glow" {
+                let hi_fg = if has_art {
+                    (255, 255, 255)
+                } else if lyric_style == "cinema_glow" {
                     m3.on_primary_container
                 } else {
                     blend_rgb(m3.primary, m3.on_surface, 0.45)
@@ -4077,7 +5593,7 @@ fn draw_page_media(
                     Some(wclip),
                 );
             } else {
-                let dim_a = if lyric_style == "cinema_glow" { 110 } else { 175 };
+                let dim_a = if lyric_style == "cinema_glow" { 115 } else { 178 };
                 fonts.draw_text_clipped(
                     pixmap,
                     wx,
@@ -4085,7 +5601,7 @@ fn draw_page_media(
                     txt,
                     main_sz,
                     true,
-                    alpha_scale(rgba_u8(m3.on_surface_variant, dim_a), op),
+                    alpha_scale(rgba_u8(lyr_sub_rgb, dim_a), op),
                     Some(lyr_clip),
                 );
             }
@@ -4104,7 +5620,7 @@ fn draw_page_media(
             main_txt,
             main_sz,
             true,
-            alpha_scale(rgba_u8(m3.on_surface, 252), op),
+            alpha_scale(rgba_u8(lyr_main_rgb, 255), op),
             Some(lyr_clip),
         );
     }
@@ -4123,7 +5639,7 @@ fn draw_page_media(
             &tr,
             sub_sz,
             true,
-            alpha_scale(rgba_u8(m3.on_surface_variant, (112.0 * ease) as u8), op),
+            alpha_scale(rgba_u8(lyr_sub_rgb, (128.0 * ease) as u8), op),
             Some(lyr_clip),
         );
     }
@@ -5134,11 +6650,7 @@ fn draw_page_settings(
         alpha_scale(rgba_u8(m3.primary, 255), op),
         None,
     );
-    let ver_txt = if en {
-        concat!("v", env!("CARGO_PKG_VERSION"), " • 2027 Edition")
-    } else {
-        concat!("v", env!("CARGO_PKG_VERSION"), " • Edisi 2027")
-    };
+    let ver_txt = concat!("v", env!("CARGO_PKG_VERSION"));
     fonts.draw_text_centered_y(
         pixmap,
         px + title_w + 8.0,
@@ -5581,11 +7093,11 @@ fn draw_page_settings(
         rry += row_stride;
     }
 
-    // Bottom 3-column M3 switch row: Startup | Shadow | Idle Eyes
+    // Bottom 4-column M3 switch row: Startup | Shadow | Idle Eyes | Auto Slim
     let start_y = ry.max(rry) + 5.0;
     let start_h = 30.0;
-    let tri_gap = 8.0;
-    let tri_w = (pw - tri_gap * 2.0) / 3.0;
+    let quad_gap = 6.0;
+    let quad_w = (pw - quad_gap * 3.0) / 4.0;
     let bottom_switches = [
         (
             px,
@@ -5594,20 +7106,26 @@ fn draw_page_settings(
             UiAction::ToggleStartup,
         ),
         (
-            px + tri_w + tri_gap,
+            px + quad_w + quad_gap,
             if en { "Shadow" } else { "Bayangan" },
             st.hover_shadow_enabled,
             UiAction::SettingToggleHoverShadow,
         ),
         (
-            px + (tri_w + tri_gap) * 2.0,
+            px + (quad_w + quad_gap) * 2.0,
             if en { "Idle Eyes" } else { "Mata Idle" },
             st.idle_eyes_enabled,
             UiAction::SettingToggleIdleEyes,
         ),
+        (
+            px + (quad_w + quad_gap) * 3.0,
+            if en { "Auto Slim" } else { "Kecil Max" },
+            st.shrink_on_maximize,
+            UiAction::SettingToggleShrinkOnMaximize,
+        ),
     ];
     for (bx, label, is_on, act) in bottom_switches {
-        let row_r = HitRect::new(bx, start_y, tri_w, start_h);
+        let row_r = HitRect::new(bx, start_y, quad_w, start_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
         let (sbg, sbg_a) = if hov {
             (m3.surface_high, gt.surface_high_a)
@@ -5618,7 +7136,7 @@ fn draw_page_settings(
             pixmap,
             bx,
             start_y,
-            tri_w,
+            quad_w,
             start_h,
             (14.0, 14.0, 14.0, 14.0),
             sbg,
@@ -5628,17 +7146,17 @@ fn draw_page_settings(
         );
         fonts.draw_text_centered_y(
             pixmap,
-            bx + 12.0,
+            bx + 10.0,
             start_y + start_h * 0.5,
             label,
-            11.2,
+            10.6,
             false,
             alpha_scale(rgba_u8(m3.on_surface, 245), op),
             None,
         );
         draw_m3_switch(
             pixmap,
-            bx + tri_w - 43.0,
+            bx + quad_w - 41.0,
             start_y + (start_h - 20.0) * 0.5,
             is_on,
             hov,
@@ -5699,6 +7217,14 @@ mod tests {
                     .iter()
                     .any(|(_, act)| *act == UiAction::SettingToggleIdleEyes),
                 "theme {:?} missing Idle Eyes toggle in Settings",
+                theme
+            );
+            assert!(
+                hitmap
+                    .items
+                    .iter()
+                    .any(|(_, act)| *act == UiAction::SettingToggleShrinkOnMaximize),
+                "theme {:?} missing Shrink-on-Maximize toggle in Settings",
                 theme
             );
 
@@ -5883,5 +7409,253 @@ mod tests {
         assert_eq!(eyes.mood, EyeMood::Sleeping);
         eyes.tick(0.05, Some((0.0, 0.0)), 0.0);
         assert_eq!(eyes.mood, EyeMood::Surprised);
+    }
+
+    #[test]
+    fn maximized_slim_mode_renders_cleanly_across_themes_and_positions() {
+        use crate::runtime::{
+            MAXIMIZED_COMPACT_W_EYES, MAXIMIZED_COMPACT_W_IDLE, MAXIMIZED_COMPACT_W_MEDIA,
+        };
+
+        let mut fonts = FontEngine::load().expect("FontEngine::load failed");
+        let mut pixmap = Pixmap::new(CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32).unwrap();
+        let mut hitmap = UiHitMap::default();
+
+        // Verify concrete bounds & non-empty pixels in top and bottom slim modes
+        for theme in [UiTheme::Classic, UiTheme::Material3, UiTheme::Material3Glass] {
+            for pos in ["top", "bottom"] {
+                for mode in 0..3 {
+                    let mut ctx = make_ctx(theme);
+                    ctx.app_state.island_position = pos.to_string();
+                    ctx.expanded = false;
+                    ctx.active_window_maximized = true;
+                    ctx.cur_h = MAXIMIZED_COMPACT_H;
+                    match mode {
+                        0 => {
+                            ctx.cur_w = MAXIMIZED_COMPACT_W_IDLE;
+                            ctx.unread_notif_count = 2;
+                        }
+                        1 => {
+                            ctx.cur_w = MAXIMIZED_COMPACT_W_MEDIA;
+                            ctx.cached_media.has_player = true;
+                            ctx.cached_media.playing = true;
+                        }
+                        _ => {
+                            ctx.cur_w = MAXIMIZED_COMPACT_W_EYES;
+                            ctx.idle_eyes_blend = 1.0;
+                            ctx.idle_inactivity_secs = 10.0;
+                        }
+                    }
+                    render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+
+                    // Center pixel inside 22px slim bar must be drawn, and pixels well outside must be clear
+                    let cx = (CANVAS_WIDTH / 2) as usize;
+                    let inside_y = if pos == "bottom" {
+                        (CANVAS_HEIGHT as usize) - 11
+                    } else {
+                        11
+                    };
+                    let outside_y = if pos == "bottom" {
+                        (CANVAS_HEIGHT as usize) - 34
+                    } else {
+                        34
+                    };
+                    let inside_a = pixmap.data()[(inside_y * CANVAS_WIDTH as usize + cx) * 4 + 3];
+                    let outside_a = pixmap.data()[(outside_y * CANVAS_WIDTH as usize + cx) * 4 + 3];
+                    assert!(
+                        inside_a > 100,
+                        "{:?} pos={} mode={} expected visible slim bar at y={}, got a={}",
+                        theme,
+                        pos,
+                        mode,
+                        inside_y,
+                        inside_a
+                    );
+                    assert_eq!(
+                        outside_a, 0,
+                        "{:?} pos={} mode={} slim bar leaked outside 22px height at y={}",
+                        theme, pos, mode, outside_y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m3_dynamic_media_weather_and_telemetry_renders_cleanly() {
+        use crate::runtime::EXPANDED_W;
+        use crate::weather::WeatherSnapshot;
+
+        let mut fonts = FontEngine::load().expect("FontEngine::load failed");
+        let mut pixmap = Pixmap::new(CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32).unwrap();
+        let mut hitmap = UiHitMap::default();
+        let dump_dir = std::env::var("ARWILAND_MEDIA_PREVIEW_DIR").ok();
+        if let Some(ref d) = dump_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+
+        let save_preview = |pm: &Pixmap, path: &std::path::Path, crop_h: u32| {
+            let cw = 700u32;
+            let ch = crop_h.min(pm.height());
+            let x0 = (pm.width() - cw) / 2;
+            let mut img = image::RgbaImage::new(cw, ch);
+            let src = pm.data();
+            for y in 0..ch {
+                for x in 0..cw {
+                    let fx = x as f32 / cw as f32;
+                    let fy = y as f32 / ch as f32;
+                    // Vibrant desktop wallpaper gradient to verify Material 3 Glass translucency
+                    let bg_r = 42.0 + fx * 112.0 + fy * 36.0;
+                    let bg_g = 34.0 + (1.0 - fx) * 74.0 + fy * 48.0;
+                    let bg_b = 118.0 + (1.0 - fy) * 84.0;
+                    let sx = x0 + x;
+                    let idx = ((y * pm.width() + sx) * 4) as usize;
+                    let sr = src[idx] as f32;
+                    let sg = src[idx + 1] as f32;
+                    let sb = src[idx + 2] as f32;
+                    let sa = src[idx + 3] as f32 / 255.0;
+                    let inv = 1.0 - sa;
+                    img.put_pixel(
+                        x,
+                        y,
+                        image::Rgba([
+                            (sr + bg_r * inv).clamp(0.0, 255.0) as u8,
+                            (sg + bg_g * inv).clamp(0.0, 255.0) as u8,
+                            (sb + bg_b * inv).clamp(0.0, 255.0) as u8,
+                            255,
+                        ]),
+                    );
+                }
+            }
+            let _ = img.save(path);
+        };
+
+        for (theme, prefix) in [
+            (UiTheme::Material3, "m3"),
+            (UiTheme::Material3Glass, "m3_glass"),
+        ] {
+            // 1. Idle (No active player) -> Dynamic Google Pixel Weather + M3 CPU/RAM/Volume
+            let mut ctx = make_ctx(theme);
+            ctx.expanded = true;
+            ctx.active_tab = ActiveTab::Media;
+            ctx.cached_media.has_player = false;
+            ctx.cached_media.playing = false;
+            ctx.cached_metrics.cpu_usage = 34.0;
+            ctx.cached_metrics.ram_usage = 58.0;
+            ctx.cached_metrics.ram_used_gb = 9.3;
+            ctx.cached_metrics.ram_total_gb = 16.0;
+            ctx.cur_volume_pct = 72;
+            ctx.disp_volume_pct = 72.0;
+            ctx.weather = WeatherSnapshot::sample_preview("Jakarta", true);
+            ctx.cur_w = EXPANDED_W;
+            ctx.cur_h = ctx.compute_tab_expanded_h();
+            ctx.expanded_target_h = ctx.cur_h;
+            render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::WeatherRefresh));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::VolBar));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::VolMute));
+            assert!(!hitmap.items.iter().any(|(_, a)| *a == UiAction::MediaPlayPause));
+            if let Some(ref d) = dump_dir {
+                save_preview(
+                    &pixmap,
+                    &std::path::Path::new(d).join(format!("{prefix}_media_weather_day.png")),
+                    255,
+                );
+            }
+
+            // 1b. Night Weather + Muted Volume preview
+            ctx.weather = WeatherSnapshot::sample_preview("Bandung", false);
+            ctx.cur_volume_muted = true;
+            render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+            if let Some(ref d) = dump_dir {
+                save_preview(
+                    &pixmap,
+                    &std::path::Path::new(d).join(format!("{prefix}_media_weather_night.png")),
+                    255,
+                );
+            }
+            ctx.cur_volume_muted = false;
+
+            // 2. Active Player (No Lyrics, with Full-Bleed Pixel Album Art!) -> Pixel Media + M3 CPU/RAM/Volume
+            let mut art_img = image::RgbaImage::new(360, 220);
+            for y in 0..220u32 {
+                for x in 0..360u32 {
+                    // Moody monochrome dusk horizon + dramatic center silhouette (resembling user's Pixel screenshot)
+                    let base = if y < 126 {
+                        (142.0 - (y as f32 / 126.0) * 32.0) as u8
+                    } else if y < 156 {
+                        (102.0 - ((y - 126) as f32 / 30.0) * 26.0) as u8
+                    } else {
+                        (74.0 - ((y - 156) as f32 / 64.0) * 20.0) as u8
+                    };
+                    let dx = x as f32 - 178.0;
+                    let dy = y as f32 - 142.0;
+                    let is_car = dy > 2.0 && dy < 66.0 && dx.abs() < (78.0 + dy * 0.45);
+                    let is_fig = (y >= 58 && y <= 146 && dx.abs() < 24.0)
+                        || (y >= 72 && y <= 90 && dx.abs() < 64.0);
+                    let v = if is_fig {
+                        22
+                    } else if is_car {
+                        (base as f32 * 0.36) as u8
+                    } else {
+                        base
+                    };
+                    art_img.put_pixel(x, y, image::Rgba([v, v, v, 255]));
+                }
+            }
+            let mut png_bytes = Vec::new();
+            let _ = image::DynamicImage::ImageRgba8(art_img)
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png);
+            let sample_art = crate::album_art::decode_to_squircle(&png_bytes);
+
+            ctx.album_art = sample_art.clone();
+            ctx.cached_media.has_player = true;
+            ctx.cached_media.playing = true;
+            ctx.cached_media.player_name = "Spotify".to_string();
+            ctx.cached_media.title = "About You".to_string();
+            ctx.cached_media.artist = "The 1975".to_string();
+            ctx.cached_media.length_secs = 326;
+            ctx.interp_pos_sec = 94.0;
+            ctx.play_morph = 1.0;
+            ctx.seek_wave_amp = 1.0;
+            ctx.cur_lyric.clear();
+            ctx.cur_h = ctx.compute_tab_expanded_h();
+            ctx.expanded_target_h = ctx.cur_h;
+            render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::MediaPlayPause));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::MediaSeekBar));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::VolBar));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::VolMute));
+            if let Some(ref d) = dump_dir {
+                save_preview(
+                    &pixmap,
+                    &std::path::Path::new(d).join(format!("{prefix}_media_player.png")),
+                    255,
+                );
+            }
+
+            // 3. Active Player WITH Lyrics -> Pixel Full-Bleed Player + 3-Line Lyrics + M3 CPU/RAM/Vol + Mini Weather Glance
+            ctx.weather = WeatherSnapshot::sample_preview("Jakarta", true);
+            ctx.prev_lyric = "I know a place".to_string();
+            ctx.cur_lyric = "It's somewhere I go when I need to remember your face".to_string();
+            ctx.next_lyric = "We get married in our heads".to_string();
+            ctx.media_lyric_anim_prog = 1.0;
+            ctx.cur_h = ctx.compute_tab_expanded_h();
+            ctx.expanded_target_h = ctx.cur_h;
+            render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::MediaPlayPause));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::VolBar));
+            assert!(hitmap.items.iter().any(|(_, a)| *a == UiAction::WeatherRefresh));
+            if let Some(ref d) = dump_dir {
+                save_preview(
+                    &pixmap,
+                    &std::path::Path::new(d).join(format!("{prefix}_media_lyrics.png")),
+                    315,
+                );
+            }
+        }
     }
 }

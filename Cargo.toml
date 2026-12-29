@@ -1,8 +1,8 @@
 [package]
 name = "arwiland"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
-description = "Arwiland 2027 Edition - Ultra-Lightweight Universal Dynamic Island & Living Notch"
+description = "Arwiland - Ultra-Lightweight Universal Dynamic Island & Living Notch"
 authors = ["Siti Arwiyah, S.Kom"]
 
 [dependencies]

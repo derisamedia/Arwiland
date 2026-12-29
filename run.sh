@@ -2,7 +2,13 @@
 set -e
 
 if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
-    exec sudo -u "$SUDO_USER" HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)" "$0" "$@"
+    TARGET_UID="$(id -u "$SUDO_USER")"
+    TARGET_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    exec sudo -u "$SUDO_USER" \
+        HOME="$TARGET_HOME" \
+        XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+        "$0" "$@"
 fi
 
 cd "$(dirname "$0")"
@@ -39,6 +45,27 @@ elif [ -f "$HOME/.local/bin/arwiland" ]; then
 else
     cargo build --release
     BIN="./target/release/arwiland"
+fi
+
+# Pastikan helper ekstensi GNOME Shell terpasang & aktif pada sesi GNOME Wayland
+GNOME_EXT_UUID="arwiland-window-watcher@arwiland.id"
+GNOME_EXT_SRC="./assets/gnome-extension/$GNOME_EXT_UUID"
+if [ -d "$GNOME_EXT_SRC" ] && command -v gnome-shell >/dev/null 2>&1; then
+    GNOME_EXT_DST="$HOME/.local/share/gnome-shell/extensions/$GNOME_EXT_UUID"
+    if [ ! -f "$GNOME_EXT_DST/extension.js" ] || ! cmp -s "$GNOME_EXT_SRC/extension.js" "$GNOME_EXT_DST/extension.js" || ! cmp -s "$GNOME_EXT_SRC/metadata.json" "$GNOME_EXT_DST/metadata.json"; then
+        mkdir -p "$GNOME_EXT_DST" 2>/dev/null || true
+        cp -f "$GNOME_EXT_SRC/metadata.json" "$GNOME_EXT_DST/metadata.json" 2>/dev/null || true
+        cp -f "$GNOME_EXT_SRC/extension.js" "$GNOME_EXT_DST/extension.js" 2>/dev/null || true
+    fi
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if gnome-extensions info "$GNOME_EXT_UUID" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.2
+        done
+        gnome-extensions enable "$GNOME_EXT_UUID" >/dev/null 2>&1 || true
+    fi
 fi
 
 if [ "${1:-}" = "--fg" ] || [ "${1:-}" = "--foreground" ]; then

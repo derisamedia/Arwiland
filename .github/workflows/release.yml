@@ -40,11 +40,12 @@ jobs:
       - name: Package Linux (.deb, .rpm, Portable .tar.gz)
         run: |
           # --- 1. Portable tar.gz ---
-          mkdir -p dist-linux/Arwiland
+          mkdir -p dist-linux/Arwiland/assets
           cp target/release/arwiland dist-linux/Arwiland/
           cp assets/arwiland.svg dist-linux/Arwiland/
-          cp install.sh run.sh dist-linux/Arwiland/
-          chmod +x dist-linux/Arwiland/arwiland dist-linux/Arwiland/install.sh dist-linux/Arwiland/run.sh
+          cp -r assets/gnome-extension dist-linux/Arwiland/assets/
+          cp install.sh run.sh uninstall.sh dist-linux/Arwiland/
+          chmod +x dist-linux/Arwiland/arwiland dist-linux/Arwiland/install.sh dist-linux/Arwiland/run.sh dist-linux/Arwiland/uninstall.sh
           tar -czf Arwiland-Linux-x86_64-Portable.tar.gz -C dist-linux Arwiland
 
           # --- 2. Debian / Ubuntu (.deb) ---
@@ -77,15 +78,15 @@ jobs:
 
           cat << 'EOF' > pkg-deb/DEBIAN/control
           Package: arwiland
-          Version: 0.0.5
+          Version: 0.0.6
           Section: utils
           Priority: optional
           Architecture: amd64
           Depends: libc6, curl
           Maintainer: Siti Arwiyah, S.Kom <yuimizuno86@gmail.com>
           Description: Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
-           Dynamic Island & Living Notch with Media Player,
-           Word-Synced Lyrics, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
+           Dynamic Island & Living Notch with Media Player, Live Weather,
+           Word-Synced Lyrics, System Telemetry, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
           EOF
 
           dpkg-deb --build pkg-deb Arwiland-Linux-amd64.deb
@@ -96,7 +97,7 @@ jobs:
 
           cat << EOF > "$RPM_TOP/SPECS/arwiland.spec"
           Name:           arwiland
-          Version:        0.0.5
+          Version:        0.0.6
           Release:        1
           Summary:        Arwiland - Ultra-Lightweight Dynamic Island & Living Notch
           License:        MIT
@@ -105,8 +106,8 @@ jobs:
           Requires:       glibc, curl
 
           %description
-          Dynamic Island & Living Notch with Media Player,
-          Word-Synced Lyrics, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
+          Dynamic Island & Living Notch with Media Player, Live Weather,
+          Word-Synced Lyrics, System Telemetry, Notifications, Focus Timer, To-Do, File Shelf, and Prayer Times.
 
           %install
           mkdir -p %{buildroot}/usr/bin
@@ -167,7 +168,7 @@ jobs:
           # --- 2. NSIS Installer (Setup.exe) ---
           $nsis = @'
           !include "MUI2.nsh"
-          Name "Arwiland v0.0.5 (2027 Edition)"
+          Name "Arwiland v0.0.6"
           OutFile "Arwiland-Windows-x64-Setup.exe"
           InstallDir "$LOCALAPPDATA\Programs\Arwiland"
           RequestExecutionLevel user
@@ -189,12 +190,12 @@ jobs:
           !insertmacro MUI_LANGUAGE "Indonesian"
           !insertmacro MUI_LANGUAGE "English"
 
-          VIProductVersion "0.0.5.0"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Arwiland 2027 Edition"
+          VIProductVersion "0.0.6.0"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "Arwiland"
           VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Siti Arwiyah, S.Kom"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Arwiland 2027 Edition - Dynamic Island & Living Notch Installer"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2027 Siti Arwiyah, S.Kom"
-          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.5.0"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Arwiland - Dynamic Island & Living Notch Installer"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) Siti Arwiyah, S.Kom"
+          VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.0.6.0"
 
           Section "Install"
             SetOutPath "$INSTDIR"
@@ -207,7 +208,7 @@ jobs:
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayIcon" "$INSTDIR\arwiland.exe,0"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "Publisher" "Siti Arwiyah, S.Kom"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.5"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Arwiland" "DisplayVersion" "0.0.6"
           SectionEnd
 
           Section "Uninstall"
@@ -266,18 +267,32 @@ jobs:
       - name: Publish Release to GitHub Releases Tab
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.5' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.6' }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} (2027 Edition) — Linux & Windows 10/11', github.ref_name) || 'Arwiland v0.0.5 (2027 Edition) — Linux & Windows 10/11' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Arwiland {0} — Linux & Windows 10/11', github.ref_name) || 'Arwiland v0.0.6 — Linux & Windows 10/11' }}
           body: |
-            ## 🏝️ Arwiland v0.0.5 — 2027 Edition
-            Aplikasi native yang ringan untuk **Linux** dan **Windows 10/11**. Pilih installer sesuai sistem operasi kamu:
+            ## Arwiland v0.0.6
 
-            - 🪟 **Windows 10 / 11 (Installer)**: Unduh **`Arwiland-Windows-x64-Setup.exe`**
-            - 🪟 **Windows 10 / 11 (Portable)**: Unduh **`Arwiland-Windows-x64-Portable.zip`** atau langsung **`Arwiland-Windows-x64.exe`**
-            - 🐧 **Linux (Ubuntu / Debian / Mint)**: Unduh **`Arwiland-Linux-amd64.deb`** (`sudo apt install ./Arwiland-Linux-amd64.deb`)
-            - 🎩 **Linux (Fedora / RHEL / openSUSE)**: Unduh **`Arwiland-Linux-x86_64.rpm`** (`sudo dnf install ./Arwiland-Linux-x86_64.rpm`)
-            - 📦 **Linux (Portable)**: Unduh **`Arwiland-Linux-x86_64-Portable.tar.gz`**
+            Arwiland v0.0.6 introduces a dynamic Media dashboard for Material 3 and Material 3 Glass, live local weather forecasting, Material 3 Expressive hardware telemetry, and automatic compact slimming when windows are maximized.
+
+            ### Highlights
+
+            - **Dynamic Media Tab (Material 3 & Material 3 Glass)**: Automatically switches between a flat Google Pixel-inspired Weather card (live Open-Meteo current conditions, high/low temperatures, feels-like, humidity, wind, precipitation chance, and 4-hour forecast) when idle and a full-bleed Google Pixel-style Media Player (high-resolution album art backdrop with uniform flat scrim, outlined output badge, morphing Play/Pause squircle, single-row squiggly seekbar, and borderless rolling lyrics) when media is active.
+            - **Material 3 Expressive System Telemetry & Volume**: Adds always-accessible 270-degree Material 3 arc gauges for live CPU and RAM usage alongside an interactive Material 3 volume slider with mute toggle in both Material 3 and Material 3 Glass themes.
+            - **Auto-Shrink on Maximized Windows**: Automatically slims the compact notch/island when the active window on the primary monitor is maximized or fullscreen across X11, Windows 10/11, and GNOME Wayland (via the included optional GNOME Shell Window Watcher helper extension).
+            - **UI Polish & Packaging**: Refined Idle Eyes rendering, updated Linux installation and uninstallation scripts, and streamlined application metadata across all builds.
+
+            ### Downloads
+
+            Select the package matching your operating system:
+
+            | Platform | Package | Installation |
+            | :--- | :--- | :--- |
+            | **Windows 10 / 11 (Installer)** | `Arwiland-Windows-x64-Setup.exe` | Run the installer and follow the setup wizard. |
+            | **Windows 10 / 11 (Portable)** | `Arwiland-Windows-x64-Portable.zip` / `Arwiland-Windows-x64.exe` | Extract and launch `arwiland.exe` directly without installation. |
+            | **Linux (Ubuntu / Debian / Mint)** | `Arwiland-Linux-amd64.deb` | `sudo apt install ./Arwiland-Linux-amd64.deb` |
+            | **Linux (Fedora / RHEL / openSUSE)** | `Arwiland-Linux-x86_64.rpm` | `sudo dnf install ./Arwiland-Linux-x86_64.rpm` |
+            | **Linux (Portable)** | `Arwiland-Linux-x86_64-Portable.tar.gz` | Extract and run `./run.sh`, or `./install.sh` to install locally. |
           draft: false
           prerelease: false
           make_latest: "true"

@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -164,6 +165,122 @@ fn wait_for_session_ready_before_x11() {
     }
 }
 
+struct EwmhMaxAtoms {
+    net_active_window: Option<u32>,
+    net_wm_state: Option<u32>,
+    state_max_h: Option<u32>,
+    state_max_v: Option<u32>,
+    state_fullscreen: Option<u32>,
+    state_hidden: Option<u32>,
+    net_wm_window_type: Option<u32>,
+    type_desktop: Option<u32>,
+    type_dock: Option<u32>,
+    net_frame_extents: Option<u32>,
+}
+
+impl EwmhMaxAtoms {
+    fn intern_all(conn: &RustConnection) -> Self {
+        Self {
+            net_active_window: intern(conn, b"_NET_ACTIVE_WINDOW"),
+            net_wm_state: intern(conn, b"_NET_WM_STATE"),
+            state_max_h: intern(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            state_max_v: intern(conn, b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            state_fullscreen: intern(conn, b"_NET_WM_STATE_FULLSCREEN"),
+            state_hidden: intern(conn, b"_NET_WM_STATE_HIDDEN"),
+            net_wm_window_type: intern(conn, b"_NET_WM_WINDOW_TYPE"),
+            type_desktop: intern(conn, b"_NET_WM_WINDOW_TYPE_DESKTOP"),
+            type_dock: intern(conn, b"_NET_WM_WINDOW_TYPE_DOCK"),
+            net_frame_extents: intern(conn, b"_NET_FRAME_EXTENTS"),
+        }
+    }
+}
+
+struct WaylandMaxProbe {
+    is_wayland: bool,
+    is_gnome: bool,
+    dbus_conn: Option<zbus::blocking::Connection>,
+    dbus_retry_after: Instant,
+    arwiland_ext_retry_after: Instant,
+    win_calls_retry_after: Instant,
+    tried_auto_enable_ext: bool,
+}
+
+impl WaylandMaxProbe {
+    fn new() -> Self {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|s| s.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false);
+        let now = Instant::now();
+        Self {
+            is_wayland,
+            is_gnome: is_gnome_desktop(),
+            dbus_conn: None,
+            dbus_retry_after: now,
+            arwiland_ext_retry_after: now,
+            win_calls_retry_after: now,
+            tried_auto_enable_ext: false,
+        }
+    }
+
+    fn query(&mut self, mon_w: i32, mon_h: i32) -> Option<bool> {
+        if !self.is_wayland {
+            return None;
+        }
+        if let Some(res) = query_hyprland_maximized(mon_w, mon_h) {
+            return Some(res);
+        }
+        if let Some(res) = query_sway_maximized(mon_w, mon_h) {
+            return Some(res);
+        }
+        if self.is_gnome {
+            let now = Instant::now();
+            if self.dbus_conn.is_none() {
+                if now < self.dbus_retry_after {
+                    return None;
+                }
+                match zbus::blocking::Connection::session() {
+                    Ok(c) => self.dbus_conn = Some(c),
+                    Err(_) => {
+                        self.dbus_retry_after = now + Duration::from_secs(10);
+                        return None;
+                    }
+                }
+            }
+            if let Some(ref conn) = self.dbus_conn {
+                if now >= self.arwiland_ext_retry_after {
+                    match query_gnome_arwiland_watcher(conn) {
+                        Some(v) => return Some(v),
+                        None => {
+                            // If our companion GNOME extension was freshly installed (state == INITIALIZED)
+                            // but not yet enabled due to GNOME Shell's async FileMonitor discovery,
+                            // enable it cleanly once without overriding an explicit user disable.
+                            if !self.tried_auto_enable_ext
+                                && try_enable_initialized_gnome_watcher(conn)
+                            {
+                                self.tried_auto_enable_ext = true;
+                                if let Some(v) = query_gnome_arwiland_watcher(conn) {
+                                    return Some(v);
+                                }
+                            }
+                            self.arwiland_ext_retry_after = now + Duration::from_secs(5);
+                        }
+                    }
+                }
+                if now >= self.win_calls_retry_after {
+                    match query_gnome_window_calls(conn, mon_w, mon_h) {
+                        Some(v) => return Some(v),
+                        None => {
+                            self.win_calls_retry_after = now + Duration::from_secs(10);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct X11OverlayWindow {
     conn: RustConnection,
     screen_num: usize,
@@ -172,6 +289,7 @@ pub struct X11OverlayWindow {
     pub width: u16,
     pub height: u16,
     refresh_hz: u32,
+    mon_rect: (i32, i32, i32, i32),
     is_bottom: bool,
     y_offset: i32,
     prev_blit_h: u16,
@@ -179,6 +297,9 @@ pub struct X11OverlayWindow {
     min_keycode: u8,
     keysyms_per_keycode: u8,
     keysyms: Vec<u32>,
+    ewmh_atoms: EwmhMaxAtoms,
+    wayland_probe: WaylandMaxProbe,
+    last_active_maximized: bool,
 }
 
 fn connect_x11_with_retry() -> Result<(RustConnection, usize), String> {
@@ -405,6 +526,9 @@ impl X11OverlayWindow {
         );
         conn.flush().map_err(|e| format!("flush failed: {e}"))?;
 
+        let ewmh_atoms = EwmhMaxAtoms::intern_all(&conn);
+        let wayland_probe = WaylandMaxProbe::new();
+
         Ok(Self {
             conn,
             screen_num,
@@ -413,6 +537,7 @@ impl X11OverlayWindow {
             width,
             height,
             refresh_hz,
+            mon_rect: (mon_x, mon_y, mon_w, mon_h),
             is_bottom,
             y_offset: y_off,
             prev_blit_h: height,
@@ -420,6 +545,9 @@ impl X11OverlayWindow {
             min_keycode,
             keysyms_per_keycode,
             keysyms,
+            ewmh_atoms,
+            wayland_probe,
+            last_active_maximized: false,
         })
     }
 
@@ -438,6 +566,7 @@ impl X11OverlayWindow {
         let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
             detect_primary_monitor(&self.conn, root, screen);
         self.refresh_hz = refresh_hz;
+        self.mon_rect = (mon_x, mon_y, mon_w, mon_h);
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if is_bottom {
             mon_y + mon_h - self.height as i32 - y_off
@@ -464,6 +593,7 @@ impl X11OverlayWindow {
         let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
             detect_primary_monitor(&self.conn, root, screen);
         self.refresh_hz = refresh_hz;
+        self.mon_rect = (mon_x, mon_y, mon_w, mon_h);
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if self.is_bottom {
             mon_y + mon_h - self.height as i32 - self.y_offset
@@ -517,6 +647,7 @@ impl X11OverlayWindow {
         let (mon_x, mon_y, mon_w, mon_h, refresh_hz) =
             detect_primary_monitor(&self.conn, root, screen);
         self.refresh_hz = refresh_hz;
+        self.mon_rect = (mon_x, mon_y, mon_w, mon_h);
         let win_x = mon_x + ((mon_w - self.width as i32) / 2).max(0);
         let win_y = if self.is_bottom {
             mon_y + mon_h - self.height as i32 - self.y_offset
@@ -643,6 +774,149 @@ impl X11OverlayWindow {
 
     pub fn refresh_rate_hz(&self) -> u32 {
         self.refresh_hz
+    }
+
+    /// Returns `true` when the active window on the primary monitor is maximized or fullscreen.
+    /// Supports native Wayland compositors (Hyprland, Sway, GNOME via companion extension / Window Calls)
+    /// and seamlessly falls back to universal X11/XWayland EWMH detection.
+    pub fn is_active_window_maximized(&mut self) -> bool {
+        let (mon_x, mon_y, mon_w, mon_h) = self.mon_rect;
+        if let Some(wl_max) = self.wayland_probe.query(mon_w, mon_h) {
+            self.last_active_maximized = wl_max;
+            return wl_max;
+        }
+        let x11_max = self.query_x11_active_maximized(mon_x, mon_y, mon_w, mon_h);
+        self.last_active_maximized = x11_max;
+        x11_max
+    }
+
+    fn query_x11_active_maximized(
+        &self,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+    ) -> bool {
+        let Some(active_atom) = self.ewmh_atoms.net_active_window else {
+            return false;
+        };
+        let root = self.conn.setup().roots[self.screen_num].root;
+        let active_win = self
+            .conn
+            .get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+            .unwrap_or(0);
+
+        if active_win == 0 {
+            return false;
+        }
+        if active_win == self.win {
+            return self.last_active_maximized;
+        }
+
+        // Ignore desktop wallpaper & dock/panel windows.
+        if let Some(type_atom) = self.ewmh_atoms.net_wm_window_type {
+            if let Some(reply) = self
+                .conn
+                .get_property(false, active_win, type_atom, AtomEnum::ATOM, 0, 16)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                if let Some(vals) = reply.value32() {
+                    for a in vals {
+                        if Some(a) == self.ewmh_atoms.type_desktop
+                            || Some(a) == self.ewmh_atoms.type_dock
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut max_h = false;
+        let mut max_v = false;
+        let mut fullscreen = false;
+        if let Some(state_atom) = self.ewmh_atoms.net_wm_state {
+            if let Some(reply) = self
+                .conn
+                .get_property(false, active_win, state_atom, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                if let Some(vals) = reply.value32() {
+                    for a in vals {
+                        if Some(a) == self.ewmh_atoms.state_hidden {
+                            return false;
+                        }
+                        if Some(a) == self.ewmh_atoms.state_max_h {
+                            max_h = true;
+                        } else if Some(a) == self.ewmh_atoms.state_max_v {
+                            max_v = true;
+                        } else if Some(a) == self.ewmh_atoms.state_fullscreen {
+                            fullscreen = true;
+                        }
+                    }
+                }
+            }
+        }
+        let ewmh_maximized = (max_h && max_v) || fullscreen;
+
+        // Verify window resides on the primary monitor (and check geometry fallback for frameless/tiling WMs).
+        let Some(geom) = self
+            .conn
+            .get_geometry(active_win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return ewmh_maximized;
+        };
+        let (rx, ry) = self
+            .conn
+            .translate_coordinates(active_win, root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| (r.dst_x as i32, r.dst_y as i32))
+            .unwrap_or((geom.x as i32, geom.y as i32));
+
+        let (ext_l, ext_r, ext_t, ext_b) = self
+            .ewmh_atoms
+            .net_frame_extents
+            .and_then(|a| {
+                self.conn
+                    .get_property(false, active_win, a, AtomEnum::CARDINAL, 0, 4)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+            })
+            .and_then(|r| {
+                let v: Vec<u32> = r.value32()?.collect();
+                if v.len() >= 4 {
+                    Some((v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((0, 0, 0, 0));
+
+        let fx = rx - ext_l;
+        let fy = ry - ext_t;
+        let fw = geom.width as i32 + ext_l + ext_r;
+        let fh = geom.height as i32 + ext_t + ext_b;
+
+        let cx = fx + fw / 2;
+        let cy = fy + fh / 2;
+        let on_primary = cx >= mon_x && cx < mon_x + mon_w && cy >= mon_y && cy < mon_y + mon_h;
+        if !on_primary {
+            return false;
+        }
+
+        if ewmh_maximized {
+            return true;
+        }
+        // Fallback for tiling WMs or frameless maximized windows covering the monitor area
+        fw >= (mon_w - 24).max(320) && fh >= (mon_h - 96).max(240)
     }
 
     pub fn wait_events_us(&self, timeout_us: u64) {
@@ -901,4 +1175,226 @@ fn set_ewmh_overlay_hints(conn: &RustConnection, win: u32) {
                 conn.change_property32(PropMode::REPLACE, win, wm_state, AtomEnum::ATOM, &states);
         }
     }
+}
+
+fn query_gnome_arwiland_watcher(conn: &zbus::blocking::Connection) -> Option<bool> {
+    let reply = conn
+        .call_method(
+            Some("org.arwiland.WindowWatcher"),
+            "/org/arwiland/WindowWatcher",
+            Some("org.arwiland.WindowWatcher"),
+            "IsMaximized",
+            &(),
+        )
+        .ok()?;
+    reply.body().deserialize::<bool>().ok()
+}
+
+fn try_enable_initialized_gnome_watcher(conn: &zbus::blocking::Connection) -> bool {
+    const UUID: &str = "arwiland-window-watcher@arwiland.id";
+    let Ok(reply) = conn.call_method(
+        Some("org.gnome.Shell"),
+        "/org/gnome/Shell",
+        Some("org.gnome.Shell.Extensions"),
+        "GetExtensionInfo",
+        &(UUID,),
+    ) else {
+        return false;
+    };
+    let Ok(info) = reply
+        .body()
+        .deserialize::<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>()
+    else {
+        return false;
+    };
+    if info.is_empty() {
+        return false;
+    }
+    let already_enabled = info
+        .get("enabled")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    if already_enabled {
+        return true;
+    }
+    // ExtensionState::INITIALIZED == 6 (freshly discovered, never manually disabled).
+    // Respect user's explicit DISABLED == 2 state.
+    let state_num = info.get("state").and_then(|v| {
+        f64::try_from(v)
+            .ok()
+            .or_else(|| u32::try_from(v).ok().map(|n| n as f64))
+            .or_else(|| i32::try_from(v).ok().map(|n| n as f64))
+    });
+    if !matches!(state_num, Some(s) if (s - 6.0).abs() < 0.1) {
+        return false;
+    }
+    conn.call_method(
+        Some("org.gnome.Shell"),
+        "/org/gnome/Shell",
+        Some("org.gnome.Shell.Extensions"),
+        "EnableExtension",
+        &(UUID,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<bool>().ok())
+    .unwrap_or(false)
+}
+
+fn query_gnome_window_calls(
+    conn: &zbus::blocking::Connection,
+    mon_w: i32,
+    mon_h: i32,
+) -> Option<bool> {
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Shell"),
+            "/org/gnome/Shell/Extensions/Windows",
+            Some("org.gnome.Shell.Extensions.Windows"),
+            "List",
+            &(),
+        )
+        .ok()?;
+    let json_str: String = reply.body().deserialize().ok()?;
+    let val: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+    let arr = val.as_array()?;
+    for item in arr {
+        let focused = item.get("focus").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !focused {
+            continue;
+        }
+        let in_ws = item
+            .get("in_current_workspace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !in_ws {
+            return Some(false);
+        }
+        if item
+            .get("fullscreen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Some(true);
+        }
+        if let Some(m) = item.get("maximized") {
+            if m.as_bool() == Some(true) || m.as_i64() == Some(3) {
+                return Some(true);
+            }
+        }
+        let w = item.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let h = item.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        if w >= (mon_w - 24).max(320) && h >= (mon_h - 96).max(240) {
+            return Some(true);
+        }
+        return Some(false);
+    }
+    Some(false)
+}
+
+fn query_hyprland_maximized(mon_w: i32, mon_h: i32) -> Option<bool> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    if sig.is_empty() {
+        return None;
+    }
+    let sock_path = std::env::var("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("hypr").join(&sig).join(".socket.sock"))
+        .ok()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("/tmp/hypr").join(&sig).join(".socket.sock"));
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(25)));
+    stream.write_all(b"j/activewindow").ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    if buf.trim().is_empty() || buf.trim() == "{}" {
+        return Some(false);
+    }
+    let val: serde_json::Value = serde_json::from_str(&buf).ok()?;
+    let fs = val.get("fullscreen").and_then(|v| {
+        v.as_i64()
+            .map(|n| n > 0)
+            .or_else(|| v.as_bool())
+    });
+    if fs == Some(true) {
+        return Some(true);
+    }
+    if val
+        .get("fullscreenClient")
+        .and_then(|v| v.as_i64())
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    {
+        return Some(true);
+    }
+    if let Some(sz) = val.get("size").and_then(|v| v.as_array()) {
+        if sz.len() >= 2 {
+            let w = sz[0].as_i64().unwrap_or(0) as i32;
+            let h = sz[1].as_i64().unwrap_or(0) as i32;
+            if w >= (mon_w - 32).max(320) && h >= (mon_h - 96).max(240) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn find_sway_focused(node: &serde_json::Value, mon_w: i32, mon_h: i32) -> Option<bool> {
+    if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
+        if node
+            .get("fullscreen_mode")
+            .and_then(|v| v.as_i64())
+            .map(|n| n > 0)
+            .unwrap_or(false)
+        {
+            return Some(true);
+        }
+        if let Some(rect) = node.get("rect") {
+            let w = rect.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let h = rect.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if w >= (mon_w - 32).max(320) && h >= (mon_h - 96).max(240) {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(res) = find_sway_focused(child, mon_w, mon_h) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_sway_maximized(mon_w: i32, mon_h: i32) -> Option<bool> {
+    let sock = std::env::var("SWAYSOCK").ok()?;
+    if sock.is_empty() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(25)));
+    // i3/Sway IPC header: "i3-ipc" + payload_len(0u32 LE) + GET_TREE(4u32 LE)
+    let mut req = [0u8; 14];
+    req[..6].copy_from_slice(b"i3-ipc");
+    req[10..14].copy_from_slice(&4u32.to_le_bytes());
+    stream.write_all(&req).ok()?;
+
+    let mut hdr = [0u8; 14];
+    stream.read_exact(&mut hdr).ok()?;
+    if &hdr[..6] != b"i3-ipc" {
+        return None;
+    }
+    let len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+    if len == 0 || len > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    Some(find_sway_focused(&root, mon_w, mon_h).unwrap_or(false))
 }

@@ -7,6 +7,7 @@ use std::thread;
 
 pub const ALBUM_ART_SIZE: u32 = 58;
 const ALBUM_ART_RADIUS: f32 = 15.5;
+const COVER_MAX_DIM: u32 = 384;
 const MAX_RAW_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -14,6 +15,10 @@ pub struct AlbumArt {
     pub size: u32,
     /// Premultiplied RGBA8 pixels with anti-aliased rounded-square (squircle) mask baked in.
     pub premul_rgba: Vec<u8>,
+    /// High-resolution straight RGBA8 cover image (aspect-preserved) for full-bleed Pixel Media card.
+    pub cover_w: u32,
+    pub cover_h: u32,
+    pub cover_rgba: Vec<u8>,
     /// Extracted vibrant Material 3 seed color from the album artwork (for Dynamic Color).
     pub seed_rgb: Option<(u8, u8, u8)>,
 }
@@ -193,9 +198,22 @@ pub fn decode_to_squircle(raw_bytes: &[u8]) -> Option<Arc<AlbumArt>> {
 
     let seed_rgb = extract_seed_rgb(&rgba);
 
+    // High-res aspect-preserved cover for Pixel-style full-bleed media card backdrop
+    let cover_img = if w > COVER_MAX_DIM || h > COVER_MAX_DIM {
+        img.resize(COVER_MAX_DIM, COVER_MAX_DIM, FilterType::Triangle)
+    } else {
+        img
+    };
+    let cover_rgba_img = cover_img.to_rgba8();
+    let (cover_w, cover_h) = cover_rgba_img.dimensions();
+    let cover_rgba = cover_rgba_img.into_raw();
+
     Some(Arc::new(AlbumArt {
         size: sz,
         premul_rgba: premul,
+        cover_w,
+        cover_h,
+        cover_rgba,
         seed_rgb,
     }))
 }
@@ -295,7 +313,7 @@ fn fetch_itunes_fallback(title: &str, artist: &str) -> Option<Arc<AlbumArt>> {
         .results?
         .into_iter()
         .find_map(|item| item.artwork_url_100)?;
-    let hi_url = art_url.replace("100x100bb", "200x200bb");
+    let hi_url = art_url.replace("100x100bb", "400x400bb");
     let bytes = fetch_url_bytes(&hi_url).or_else(|| fetch_url_bytes(&art_url))?;
     decode_to_squircle(&bytes)
 }

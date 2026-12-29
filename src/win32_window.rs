@@ -11,9 +11,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
-    GetMonitorInfoW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
-    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS,
+    ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,8 +39,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsWindowVisible, LoadCursorW,
-    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassW,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
     ShowWindow, TranslateMessage, UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW,
     CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MB_ICONASTERISK, MSG,
@@ -143,6 +145,7 @@ pub struct Win32OverlayWindow {
     prev_dirty_rect: (u16, u16, u16, u16),
     full_present_needed: bool,
     refresh_hz: u32,
+    last_active_maximized: bool,
 }
 
 fn get_x_lparam(lp: LPARAM) -> i16 {
@@ -448,12 +451,89 @@ impl Win32OverlayWindow {
                 prev_dirty_rect: (0, 0, width, height),
                 full_present_needed: true,
                 refresh_hz,
+                last_active_maximized: false,
             })
         }
     }
 
     pub fn refresh_rate_hz(&self) -> u32 {
         self.refresh_hz
+    }
+
+    /// Returns `true` when the active foreground window on the primary monitor is maximized
+    /// (`IsZoomed`) or covers the full work area / monitor (borderless fullscreen).
+    pub fn is_active_window_maximized(&mut self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                self.last_active_maximized = false;
+                return false;
+            }
+            if fg == self.hwnd {
+                return self.last_active_maximized;
+            }
+            if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+                self.last_active_maximized = false;
+                return false;
+            }
+
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(fg, &mut cls_buf);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "NotifyIconOverflowWindow"
+                        | "TaskListThumbnailWnd"
+                ) {
+                    self.last_active_maximized = false;
+                    return false;
+                }
+            }
+
+            let primary_hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if fg_hmon != primary_hmon {
+                self.last_active_maximized = false;
+                return false;
+            }
+
+            if IsZoomed(fg).as_bool() {
+                self.last_active_maximized = true;
+                return true;
+            }
+
+            let mut wr = RECT::default();
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(fg, &mut wr).is_ok()
+                && GetMonitorInfoW(primary_hmon, &mut mi).as_bool()
+            {
+                let work = mi.rcWork;
+                let mon = mi.rcMonitor;
+                let covers_work = wr.left <= work.left + 8
+                    && wr.right >= work.right - 8
+                    && wr.top <= work.top + 8
+                    && wr.bottom >= work.bottom - 8;
+                let covers_mon = wr.left <= mon.left + 4
+                    && wr.right >= mon.right - 4
+                    && wr.top <= mon.top + 4
+                    && wr.bottom >= mon.bottom - 4;
+                if covers_work || covers_mon {
+                    self.last_active_maximized = true;
+                    return true;
+                }
+            }
+
+            self.last_active_maximized = false;
+            false
+        }
     }
 
     pub fn sync_monitor_and_raise(&mut self) {

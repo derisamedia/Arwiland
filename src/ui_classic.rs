@@ -8,7 +8,10 @@ use tiny_skia::{
 use crate::album_art::AlbumArt;
 use crate::lyrics::lyric_provider_label;
 use crate::notifications::IslandNotification;
-use crate::runtime::{ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H};
+use crate::runtime::{
+    ActiveTab, InputField, RuntimeContext, CANVAS_WIDTH, COMPACT_H, MAXIMIZED_COMPACT_H,
+    MIN_ISLAND_W,
+};
 use crate::state::{
     display_media_title, display_notif_app_name, display_todo_text, is_english,
     prayer_display_name, resolve_accent_palette, UiTheme, ACCENT_PRESETS,
@@ -442,8 +445,8 @@ pub(crate) fn render_island_classic(
 
     let cw = CANVAS_WIDTH as f32;
     let ch = pixmap.height() as f32;
-    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
-    let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
+    let w = (ctx.cur_w as f32).clamp(MIN_ISLAND_W as f32, cw - 4.0);
+    let h = (ctx.cur_h as f32).clamp(MAXIMIZED_COMPACT_H as f32, ch - 2.0);
     let x0 = (cw - w) * 0.5;
     let is_bottom = ctx.app_state.island_position == "bottom";
     let y0 = if is_bottom { ch - h } else { 0.0 };
@@ -452,16 +455,19 @@ pub(crate) fn render_island_classic(
 
     let style = ctx.app_state.island_style.as_str();
     let exp_h = ctx.expanded_target_h.max(160.0) as f32;
+    let compact_t = ((h - MAXIMIZED_COMPACT_H as f32)
+        / (COMPACT_H as f32 - MAXIMIZED_COMPACT_H as f32))
+        .clamp(0.0, 1.0);
     let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
 
     // Atoll-proportioned continuous notch curves (concave top ears + deep 24px bottom corners)
-    let ear_r = 11.5 + raw_prog * 5.5;
+    let ear_r = 7.5 + compact_t * 4.0 + raw_prog * 5.5;
     let shape_r = if style == "notch" {
-        15.0 + raw_prog * 10.0
+        9.5 + compact_t * 5.5 + raw_prog * 10.0
     } else if style == "dock" {
-        11.0 + raw_prog * 6.0
+        6.5 + compact_t * 4.5 + raw_prog * 6.0
     } else {
-        19.0 + raw_prog * 7.0
+        10.0 + compact_t * 9.0 + raw_prog * 7.0
     };
 
     // 1. Pitch-Black Atoll Hardware Notch Silhouette
@@ -480,9 +486,9 @@ pub(crate) fn render_island_classic(
     }
 
     let pad_x = if style == "notch" {
-        (ear_r + 9.0).clamp(20.0, 25.0)
+        (ear_r + 5.5 + compact_t * 3.5).clamp(13.0, 25.0)
     } else {
-        16.0
+        10.0 + compact_t * 6.0
     };
     let inner_left = x0 + pad_x;
     let inner_right = x0 + w - pad_x;
@@ -521,7 +527,8 @@ pub(crate) fn render_island_classic(
         }
     }
 
-    let bar_y = if is_bottom { ch - COMPACT_H as f32 } else { 0.0 };
+    let bar_h = h.min(COMPACT_H as f32);
+    let bar_y = if is_bottom { ch - bar_h } else { 0.0 };
     let body_x = x0 + (ear_r + 7.0).clamp(20.0, 24.0);
     let body_w = (w - (body_x - x0) * 2.0).max(120.0);
 
@@ -540,7 +547,16 @@ pub(crate) fn render_island_classic(
 
     if !is_bottom {
         if compact_op > 0.02 {
-            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+            draw_compact_top_bar(
+                pixmap,
+                fonts,
+                ctx,
+                inner_left,
+                inner_right,
+                bar_y,
+                bar_h,
+                compact_op,
+            );
         }
         if header_op > 0.02 {
             let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
@@ -597,7 +613,16 @@ pub(crate) fn render_island_classic(
 
     if is_bottom {
         if compact_op > 0.02 {
-            draw_compact_top_bar(pixmap, fonts, ctx, inner_left, inner_right, bar_y, compact_op);
+            draw_compact_top_bar(
+                pixmap,
+                fonts,
+                ctx,
+                inner_left,
+                inner_right,
+                bar_y,
+                bar_h,
+                compact_op,
+            );
         }
         if header_op > 0.02 {
             let hdr_y = bar_y + (COMPACT_H as f32 - 30.0) * 0.5;
@@ -616,6 +641,7 @@ pub(crate) fn render_island_classic(
 // COMPACT / CLOSED LIVE ACTIVITY BAR (ATOLL WINGS)
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn draw_compact_top_bar(
     pixmap: &mut Pixmap,
     fonts: &mut FontEngine,
@@ -623,13 +649,18 @@ fn draw_compact_top_bar(
     inner_left: f32,
     inner_right: f32,
     bar_y: f32,
+    bar_h: f32,
     op: f32,
 ) {
     let op = op.clamp(0.0, 1.0);
     if op <= 0.01 {
         return;
     }
-    let center_y = bar_y + COMPACT_H as f32 * 0.5;
+    let center_y = bar_y + bar_h * 0.5;
+    let compact_t = ((bar_h - MAXIMIZED_COMPACT_H as f32)
+        / (COMPACT_H as f32 - MAXIMIZED_COMPACT_H as f32))
+        .clamp(0.0, 1.0);
+    let eye_scale = (bar_h / COMPACT_H as f32).clamp(0.56, 1.0);
     let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
     let pal = resolve_accent_palette(&ctx.app_state.accent_color);
     let acc = resolve_atoll_accent(ctx);
@@ -651,6 +682,7 @@ fn draw_compact_top_bar(
                 inner_left,
                 inner_right,
                 center_y,
+                eye_scale,
                 acc,
                 true,
                 ctx.unread_notif_count,
@@ -664,6 +696,150 @@ fn draw_compact_top_bar(
         }
         op = info_op;
     }
+
+    // Ultra-slim miniature Atoll bar when a window is maximized so tabs & header remain unobstructed
+    let slim_op = op * ((0.55 - compact_t) / 0.35).clamp(0.0, 1.0);
+    if slim_op > 0.01 {
+        let (time_display, time_col) = if ctx.pomo_running {
+            let m = ctx.pomo_remaining_secs / 60;
+            let s = ctx.pomo_remaining_secs % 60;
+            let col = if ctx.pomo_break_mode {
+                (255, 214, 102, 255)
+            } else {
+                (acc.0, acc.1, acc.2, 255)
+            };
+            (format!("{:02}:{:02}", m, s), col)
+        } else {
+            (ctx.clock_str.clone(), (248, 248, 252, 245))
+        };
+        let font_sz = 10.2;
+        let tw = fonts.measure_width(&time_display, font_sz, true);
+        let thumb_sz = 13.0f32;
+        let spec_w = 4.0 * 1.8 + 3.0 * 1.5;
+        let lead_w = if is_playing { thumb_sz } else { 4.8 };
+        let lead_gap = 5.5;
+        let trail_extra = if is_playing { 6.0 + spec_w } else { 0.0 };
+        let unread_str = if ctx.unread_notif_count > 0 {
+            Some(ctx.unread_notif_count.min(99).to_string())
+        } else {
+            None
+        };
+        let badge_w = unread_str
+            .as_ref()
+            .map(|s| (fonts.measure_width(s, 8.4, true) + 7.0).max(13.0))
+            .unwrap_or(0.0);
+        let badge_extra = if badge_w > 0.0 { 5.0 + badge_w } else { 0.0 };
+        let total_w = lead_w + lead_gap + tw + badge_extra + trail_extra;
+        let mut cx = ((inner_left + inner_right - total_w) * 0.5).max(inner_left);
+
+        if is_playing {
+            let ty = center_y - thumb_sz * 0.5;
+            if let Some(ref art) = ctx.album_art {
+                draw_album_art_scaled(pixmap, art, cx, ty, thumb_sz, slim_op);
+            } else {
+                fill_round_rect(
+                    pixmap,
+                    cx,
+                    ty,
+                    thumb_sz,
+                    thumb_sz,
+                    3.5,
+                    alpha_scale((acc.0, acc.1, acc.2, 48), slim_op),
+                );
+                draw_music_note_icon(
+                    pixmap,
+                    cx + thumb_sz * 0.5,
+                    center_y,
+                    0.55,
+                    alpha_scale((acc.0, acc.1, acc.2, 245), slim_op),
+                );
+            }
+        } else if ctx.pomo_running {
+            let dot_col = if ctx.pomo_break_mode {
+                (255, 190, 50, 255)
+            } else {
+                (acc.0, acc.1, acc.2, 255)
+            };
+            fill_circle(
+                pixmap,
+                cx + 2.4,
+                center_y,
+                3.6,
+                alpha_scale((dot_col.0, dot_col.1, dot_col.2, 45), slim_op),
+            );
+            fill_circle(pixmap, cx + 2.4, center_y, 2.2, alpha_scale(dot_col, slim_op));
+        } else {
+            let dot_col = if ctx.unread_notif_count > 0 {
+                (acc.0, acc.1, acc.2, 245)
+            } else {
+                (130, 130, 138, 175)
+            };
+            fill_circle(pixmap, cx + 2.4, center_y, 2.1, alpha_scale(dot_col, slim_op));
+        }
+        cx += lead_w + lead_gap;
+
+        let drawn_w = fonts.draw_text_centered_y(
+            pixmap,
+            cx,
+            center_y,
+            &time_display,
+            font_sz,
+            true,
+            alpha_scale(time_col, slim_op),
+            None,
+        );
+        cx += drawn_w;
+
+        if let Some(ref b_txt) = unread_str {
+            cx += 5.0;
+            let bw = fonts.measure_width(b_txt, 8.4, true);
+            let pill_h = 12.0;
+            fill_round_rect(
+                pixmap,
+                cx,
+                center_y - pill_h * 0.5,
+                badge_w,
+                pill_h,
+                pill_h * 0.5,
+                alpha_scale((acc.0, acc.1, acc.2, 54), slim_op),
+            );
+            fonts.draw_text_centered_y(
+                pixmap,
+                cx + (badge_w - bw) * 0.5,
+                center_y,
+                b_txt,
+                8.4,
+                true,
+                alpha_scale((255, 255, 255, 250), slim_op),
+                None,
+            );
+            cx += badge_w;
+        }
+
+        if is_playing {
+            cx += 6.0;
+            draw_atoll_spectrum(
+                pixmap,
+                cx,
+                center_y,
+                true,
+                ctx.wave_phase,
+                1.8,
+                1.5,
+                2.5,
+                9.5,
+                acc,
+                slim_op,
+            );
+        }
+    }
+
+    let full_op = op * ((compact_t - 0.35) / 0.40).clamp(0.0, 1.0);
+    if full_op <= 0.01 {
+        let _ = (pal, ar, ag, ab);
+        return;
+    }
+    let op = full_op;
 
     let mut left_cursor = inner_left;
     let mut right_limit = inner_right;
@@ -3244,11 +3420,7 @@ fn draw_page_settings(
         alpha_scale((acc.0, acc.1, acc.2, 248), op),
         None,
     );
-    let ver_txt = if en {
-        concat!("v", env!("CARGO_PKG_VERSION"), " • 2027 Edition")
-    } else {
-        concat!("v", env!("CARGO_PKG_VERSION"), " • Edisi 2027")
-    };
+    let ver_txt = concat!("v", env!("CARGO_PKG_VERSION"));
     fonts.draw_text_centered_y(
         pixmap,
         px + 2.0 + title_w + 8.0,
@@ -3517,11 +3689,11 @@ fn draw_page_settings(
         rry += row_stride;
     }
 
-    // Bottom 3-column switch row: Startup | Shadow | Idle Eyes
+    // Bottom 4-column switch row: Startup | Shadow | Idle Eyes | Auto Slim
     let start_y = ry.max(rry) + 2.0;
     let start_h = 30.0;
-    let tri_gap = 8.0;
-    let tri_w = (pw - tri_gap * 2.0) / 3.0;
+    let quad_gap = 6.0;
+    let quad_w = (pw - quad_gap * 3.0) / 4.0;
     let bottom_switches = [
         (
             px,
@@ -3530,26 +3702,32 @@ fn draw_page_settings(
             UiAction::ToggleStartup,
         ),
         (
-            px + tri_w + tri_gap,
+            px + quad_w + quad_gap,
             if en { "Shadow" } else { "Bayangan" },
             st.hover_shadow_enabled,
             UiAction::SettingToggleHoverShadow,
         ),
         (
-            px + (tri_w + tri_gap) * 2.0,
+            px + (quad_w + quad_gap) * 2.0,
             if en { "Idle Eyes" } else { "Mata Idle" },
             st.idle_eyes_enabled,
             UiAction::SettingToggleIdleEyes,
         ),
+        (
+            px + (quad_w + quad_gap) * 3.0,
+            if en { "Auto Slim" } else { "Kecil Max" },
+            st.shrink_on_maximize,
+            UiAction::SettingToggleShrinkOnMaximize,
+        ),
     ];
     for (bx, label, is_on, act) in bottom_switches {
-        let row_r = HitRect::new(bx, start_y, tri_w, start_h);
+        let row_r = HitRect::new(bx, start_y, quad_w, start_h);
         let hov = row_r.contains(ctx.hover_x, ctx.hover_y);
         draw_atoll_card(
             pixmap,
             bx,
             start_y,
-            tri_w,
+            quad_w,
             start_h,
             10.5,
             if hov { ATOLL_SURFACE_HOVER } else { ATOLL_SURFACE },
@@ -3558,17 +3736,17 @@ fn draw_page_settings(
         );
         fonts.draw_text_centered_y(
             pixmap,
-            bx + 11.0,
+            bx + 9.5,
             start_y + start_h * 0.5,
             label,
-            11.1,
+            10.5,
             false,
             alpha_scale(ATOLL_TEXT_PRIMARY, op),
             None,
         );
         draw_macos_switch(
             pixmap,
-            bx + tri_w - 39.0,
+            bx + quad_w - 38.0,
             start_y + start_h * 0.5,
             is_on,
             hov,

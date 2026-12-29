@@ -11,6 +11,7 @@ mod state;
 mod sysinfo;
 mod ui_classic;
 mod ui_renderer;
+mod weather;
 #[cfg(target_os = "windows")]
 mod win32_window;
 #[cfg(target_os = "linux")]
@@ -37,7 +38,9 @@ use prayer::{
 use runtime::{
     spawn_background_monitor, wake_background_monitor, ActiveTab, InputField, RuntimeContext,
     CANVAS_HEIGHT, CANVAS_WIDTH, COMPACT_H, EXPANDED_W, IDLE_EYES_COMPACT_W,
-    IDLE_EYES_DELAY_SECS, NOTIF_TOAST_H, VOL_OSD_H, VOL_OSD_W,
+    IDLE_EYES_DELAY_SECS, MAXIMIZED_COMPACT_H, MAXIMIZED_COMPACT_W_EYES,
+    MAXIMIZED_COMPACT_W_IDLE, MAXIMIZED_COMPACT_W_MEDIA, MIN_ISLAND_W, NOTIF_TOAST_H, VOL_OSD_H,
+    VOL_OSD_W,
 };
 use state::{
     display_media_title, format_compact_idle_summary, format_file_size, is_english,
@@ -49,6 +52,7 @@ use sysinfo::{
     toggle_system_mute,
 };
 use ui_renderer::{render_island, FontEngine, UiAction, UiHitMap};
+use weather::WeatherManager;
 #[cfg(target_os = "windows")]
 use win32_window::{Win32OverlayWindow as OverlayWindow, WindowEvent};
 #[cfg(target_os = "linux")]
@@ -98,7 +102,13 @@ fn play_alert_sound() {
 
 fn compute_input_region_size(ctx: &RuntimeContext) -> (i32, i32) {
     let style = ctx.app_state.island_style.as_str();
-    let ear_trim = if style == "notch" { 24.0 } else { 0.0 };
+    let compact_t = ((ctx.cur_h - MAXIMIZED_COMPACT_H) / (COMPACT_H - MAXIMIZED_COMPACT_H))
+        .clamp(0.0, 1.0);
+    let ear_trim = if style == "notch" {
+        14.0 + compact_t * 10.0
+    } else {
+        0.0
+    };
     let w = (ctx.cur_w - ear_trim).round().max(16.0) as i32;
     let h = ctx.cur_h.round().max(16.0) as i32;
     (w, h)
@@ -109,8 +119,8 @@ fn compute_input_region_size(ctx: &RuntimeContext) -> (i32, i32) {
 fn is_point_on_island(ctx: &RuntimeContext, px: f32, py: f32) -> bool {
     let cw = CANVAS_WIDTH as f32;
     let ch = CANVAS_HEIGHT as f32;
-    let w = (ctx.cur_w as f32).clamp(160.0, cw - 4.0);
-    let h = (ctx.cur_h as f32).clamp(COMPACT_H as f32, ch - 2.0);
+    let w = (ctx.cur_w as f32).clamp(MIN_ISLAND_W as f32, cw - 4.0);
+    let h = (ctx.cur_h as f32).clamp(MAXIMIZED_COMPACT_H as f32, ch - 2.0);
     let x0 = (cw - w) * 0.5;
     let is_bottom = ctx.app_state.island_position == "bottom";
     let y0 = if is_bottom { ch - h } else { 0.0 };
@@ -119,23 +129,30 @@ fn is_point_on_island(ctx: &RuntimeContext, px: f32, py: f32) -> bool {
         return false;
     }
 
+    let compact_t = ((h - MAXIMIZED_COMPACT_H as f32)
+        / (COMPACT_H as f32 - MAXIMIZED_COMPACT_H as f32))
+        .clamp(0.0, 1.0);
     let style = ctx.app_state.island_style.as_str();
     if style == "notch" {
         let ear_r = if ctx.app_state.resolved_theme() == state::UiTheme::Classic {
             let exp_h = ctx.expanded_target_h.max(160.0) as f32;
             let raw_prog = ((h - COMPACT_H as f32) / (exp_h - COMPACT_H as f32)).clamp(0.0, 1.0);
-            11.5 + raw_prog * 5.5
+            7.5 + compact_t * 4.0 + raw_prog * 5.5
         } else {
-            14.0
+            8.0 + compact_t * 6.0
         };
         let left = x0 + ear_r;
         let right = x0 + w - ear_r;
         if px < left || px > right {
             return false;
         }
-        let corner_r = if ctx.expanded { 22.0f32 } else { 15.0f32 }
-            .min((right - left) * 0.45)
-            .min(h * 0.5);
+        let corner_r = if ctx.expanded {
+            22.0f32
+        } else {
+            9.5 + compact_t * 5.5
+        }
+        .min((right - left) * 0.45)
+        .min(h * 0.5);
         let free_dy = if is_bottom { py - y0 } else { (y0 + h) - py };
         if free_dy < corner_r {
             let dx = if px < left + corner_r {
@@ -157,9 +174,13 @@ fn is_point_on_island(ctx: &RuntimeContext, px: f32, py: f32) -> bool {
         if px < x0 || px > x0 + w || py < y0 + 1.0 || py > y0 + h - 1.0 {
             return false;
         }
-        let r = if style == "dock" { 12.0f32 } else { 19.0f32 }
-            .min(w * 0.5)
-            .min((h - 2.0) * 0.5);
+        let r = if style == "dock" {
+            7.0 + compact_t * 5.0
+        } else {
+            10.0 + compact_t * 9.0
+        }
+        .min(w * 0.5)
+        .min((h - 2.0) * 0.5);
         let top = y0 + 1.0;
         let bot = y0 + h - 1.0;
         let dx = if px < x0 + r {
@@ -192,6 +213,18 @@ fn update_target_size(ctx: &mut RuntimeContext) {
     } else if ctx.active_notif_toast.is_some() && ctx.notif_toast_remaining > 0.0 {
         ctx.target_w = ctx.notif_compact_w;
         ctx.target_h = NOTIF_TOAST_H;
+    } else if ctx.is_maximized_compact() {
+        let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
+        let base_w = if ctx.should_use_idle_eyes_width() {
+            MAXIMIZED_COMPACT_W_EYES
+        } else if is_playing {
+            MAXIMIZED_COMPACT_W_MEDIA
+        } else {
+            MAXIMIZED_COMPACT_W_IDLE
+        };
+        let unread_extra = if ctx.unread_notif_count > 0 { 16.0 } else { 0.0 };
+        ctx.target_w = base_w + unread_extra;
+        ctx.target_h = MAXIMIZED_COMPACT_H;
     } else {
         ctx.target_w = ctx.dynamic_compact_w;
         ctx.target_h = COMPACT_H;
@@ -212,13 +245,14 @@ fn expand_island(ctx: &mut RuntimeContext, notif_hub: &NotificationHub) {
     update_target_size(ctx);
 }
 
-fn apply_prayer_region(ctx: &mut RuntimeContext, reg: PrayerRegion) {
+fn apply_prayer_region(ctx: &mut RuntimeContext, reg: PrayerRegion, weather_mgr: &WeatherManager) {
     ctx.app_state.selected_city = reg.name.clone();
     ctx.app_state.prayer_lat = Some(reg.lat);
     ctx.app_state.prayer_lon = Some(reg.lon);
     ctx.app_state.prayer_tz_offset = Some(reg.tz_offset);
     ctx.app_state.prayer_tz_label = Some(reg.tz_label.clone());
     ctx.app_state.save();
+    weather_mgr.set_location(reg.name.clone(), reg.lat, reg.lon);
 
     if let Some(pos) = ctx
         .prayer_region_options
@@ -270,6 +304,7 @@ fn submit_todo(ctx: &mut RuntimeContext) {
 fn submit_prayer_search(
     ctx: &mut RuntimeContext,
     pending_prayer_result: &Arc<Mutex<Option<(String, Vec<PrayerRegion>)>>>,
+    weather_mgr: &WeatherManager,
 ) {
     let q = ctx.prayer_search_draft.trim().to_string();
     if q.is_empty() {
@@ -284,7 +319,7 @@ fn submit_prayer_search(
             format!("Dipilih: {}", first.name)
         };
         ctx.prayer_search_draft.clear();
-        apply_prayer_region(ctx, first);
+        apply_prayer_region(ctx, first, weather_mgr);
         return;
     }
     ctx.prayer_search_status = if en {
@@ -374,6 +409,7 @@ fn main() {
     let bg_mon = spawn_background_monitor();
     let lyrics_mgr = LyricsManager::new();
     let art_mgr = AlbumArtManager::new();
+    let weather_mgr = WeatherManager::new(init_region.name.clone(), init_region.lat, init_region.lon);
     let notif_hub = NotificationHub::new(ctx.app_state.notifications.clone());
     let mut banner_suppressor = SystemBannerSuppressor::new(
         ctx.app_state.notif_enabled && ctx.app_state.suppress_system_banners,
@@ -395,6 +431,9 @@ fn main() {
     let mut startup_resync_stage: u8 = 0;
     let mut last_tick = Instant::now();
     let mut last_sec_tick = Instant::now();
+    let mut last_max_check = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     let mut last_present_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -495,7 +534,7 @@ fn main() {
                         format!("Ditemukan: {}", first.name)
                     };
                     ctx.prayer_search_draft.clear();
-                    apply_prayer_region(&mut ctx, first);
+                    apply_prayer_region(&mut ctx, first, &weather_mgr);
                 } else {
                     ctx.prayer_search_status = if en {
                         format!("'{}' not found", q)
@@ -778,6 +817,9 @@ fn main() {
                                             ctx.media_sub_vel += if next == 1 { 5.2 } else { -5.2 };
                                         }
                                     }
+                                    UiAction::WeatherRefresh => {
+                                        weather_mgr.force_refresh();
+                                    }
                                     UiAction::VolBar => {
                                         ctx.vol_osd_dragging = true;
                                         let frac = ((fx - hitmap.vol_bar.x) / hitmap.vol_bar.w)
@@ -1021,11 +1063,11 @@ fn main() {
                                                 % ctx.prayer_region_options.len();
                                             let reg = ctx.prayer_region_options[next_idx].clone();
                                             ctx.prayer_selected_idx = next_idx;
-                                            apply_prayer_region(&mut ctx, reg);
+                                            apply_prayer_region(&mut ctx, reg, &weather_mgr);
                                         }
                                     }
                                     UiAction::PrayerSearchSubmit => {
-                                        submit_prayer_search(&mut ctx, &pending_prayer_result);
+                                        submit_prayer_search(&mut ctx, &pending_prayer_result, &weather_mgr);
                                     }
                                     UiAction::SettingCycleIslandStyle => {
                                         ctx.app_state.island_style = match ctx.app_state.island_style.as_str() {
@@ -1079,6 +1121,17 @@ fn main() {
                                             !ctx.app_state.idle_eyes_enabled;
                                         ctx.idle_inactivity_secs = 0.0;
                                         ctx.idle_eyes_blend = 0.0;
+                                        ctx.app_state.save();
+                                        update_target_size(&mut ctx);
+                                    }
+                                    UiAction::SettingToggleShrinkOnMaximize => {
+                                        ctx.app_state.shrink_on_maximize =
+                                            !ctx.app_state.shrink_on_maximize;
+                                        ctx.active_window_maximized = if ctx.app_state.shrink_on_maximize {
+                                            win.is_active_window_maximized()
+                                        } else {
+                                            false
+                                        };
                                         ctx.app_state.save();
                                         update_target_size(&mut ctx);
                                     }
@@ -1360,7 +1413,7 @@ fn main() {
                             needs_redraw = true;
                         }
                         Some(InputField::PrayerSearch) => {
-                            submit_prayer_search(&mut ctx, &pending_prayer_result);
+                            submit_prayer_search(&mut ctx, &pending_prayer_result, &weather_mgr);
                             needs_redraw = true;
                         }
                         None => {}
@@ -1410,6 +1463,21 @@ fn main() {
         if ctx.focused_input.is_some() {
             ctx.cursor_blink += dt * 6.0;
             needs_redraw = true;
+        }
+
+        // 1b. Periodic (~250ms) active maximized/fullscreen window detector
+        if last_max_check.elapsed() >= Duration::from_millis(250) {
+            last_max_check = now;
+            let is_max = if ctx.app_state.shrink_on_maximize {
+                win.is_active_window_maximized()
+            } else {
+                false
+            };
+            if is_max != ctx.active_window_maximized {
+                ctx.active_window_maximized = is_max;
+                update_target_size(&mut ctx);
+                needs_redraw = true;
+            }
         }
 
         // 2. 1-Second Ticker: Clock, Prayer Schedule, Pomodoro, Alarm
@@ -1636,6 +1704,10 @@ fn main() {
                 let art_changed = ctx.cached_media.art_path != new_m.art_path
                     || (ctx.cached_media.art_image.is_none() && new_m.art_image.is_some());
                 let play_changed = ctx.cached_media.playing != new_m.playing;
+                let has_player_changed = ctx.cached_media.has_player != new_m.has_player;
+                let metrics_changed = (ctx.cached_metrics.cpu_usage - guard.metrics.cpu_usage).abs() >= 0.5
+                    || (ctx.cached_metrics.ram_usage - guard.metrics.ram_usage).abs() >= 0.2
+                    || ctx.cached_metrics.battery_percent != guard.metrics.battery_percent;
 
                 let missing_timeline = new_m.playing
                     && !track_changed
@@ -1672,11 +1744,19 @@ fn main() {
                 if track_changed
                     || art_changed
                     || play_changed
-                    || (ctx.expanded && ctx.active_tab == ActiveTab::Settings)
+                    || has_player_changed
+                    || (metrics_changed
+                        && ctx.expanded
+                        && (ctx.active_tab == ActiveTab::Media || ctx.active_tab == ActiveTab::Settings))
                 {
                     needs_redraw = true;
                 }
                 ctx.cached_media = new_m;
+                if (play_changed && !ctx.expanded)
+                    || (has_player_changed && ctx.expanded && ctx.active_tab == ActiveTab::Media)
+                {
+                    update_target_size(&mut ctx);
+                }
                 ctx.cached_metrics = guard.metrics.clone();
                 ctx.album_art = art_mgr.resolve(
                     ctx.cached_media.has_player,
@@ -1698,6 +1778,14 @@ fn main() {
                 ctx.cached_media.art_image.as_ref(),
             );
             if ctx.app_state.dynamic_color || (ctx.expanded && ctx.active_tab == ActiveTab::Media) {
+                needs_redraw = true;
+            }
+        }
+        let w_seq = weather_mgr.seq();
+        if w_seq != ctx.last_weather_seq {
+            ctx.last_weather_seq = w_seq;
+            ctx.weather = weather_mgr.snapshot();
+            if ctx.expanded && ctx.active_tab == ActiveTab::Media {
                 needs_redraw = true;
             }
         }
@@ -1827,7 +1915,7 @@ fn main() {
                 ctx.app_state.notifications = ctx.notif_history.clone();
                 ctx.app_state.save();
             }
-            if ctx.expanded && ctx.active_tab == ActiveTab::Notif {
+            if (ctx.expanded && ctx.active_tab == ActiveTab::Notif) || ctx.is_maximized_compact() {
                 update_target_size(&mut ctx);
             }
             needs_redraw = true;
@@ -1984,6 +2072,9 @@ fn main() {
         if idle_eyes_now {
             if !was_idle_eyes {
                 ctx.idle_eyes.trigger_welcome_blink();
+                if ctx.is_maximized_compact() {
+                    update_target_size(&mut ctx);
+                }
                 needs_redraw = true;
             }
             if ctx.idle_eyes_blend < 1.0 {
@@ -1992,14 +2083,15 @@ fn main() {
             }
             let hover_norm = if ctx.is_hovered && ctx.hover_x >= 0.0 {
                 let cx = CANVAS_WIDTH as f32 * 0.5;
+                let bar_h = ctx.cur_h.min(COMPACT_H) as f32;
                 let cy = if ctx.app_state.island_position == "bottom" {
-                    CANVAS_HEIGHT as f32 - COMPACT_H as f32 * 0.5
+                    CANVAS_HEIGHT as f32 - bar_h * 0.5
                 } else {
-                    COMPACT_H as f32 * 0.5
+                    bar_h * 0.5
                 };
-                let half_w = (ctx.cur_w as f32 * 0.45).max(40.0);
+                let half_w = (ctx.cur_w as f32 * 0.45).max(36.0);
                 let nx = ((ctx.hover_x - cx) / half_w).clamp(-1.0, 1.0);
-                let ny = ((ctx.hover_y - cy) / (COMPACT_H as f32 * 0.5)).clamp(-1.0, 1.0);
+                let ny = ((ctx.hover_y - cy) / (bar_h * 0.5)).clamp(-1.0, 1.0);
                 Some((nx, ny))
             } else {
                 None
@@ -2034,7 +2126,8 @@ fn main() {
         let dh = ctx.target_h - ctx.cur_h;
         if dw.abs() > 0.25 || dh.abs() > 0.25 || ctx.vel_w.abs() > 0.4 || ctx.vel_h.abs() > 0.4 {
             let preset = ctx.app_state.anim_preset.as_str();
-            let compact_breathing = !ctx.expanded && (ctx.cur_h - COMPACT_H).abs() < 2.0;
+            let compact_breathing =
+                !ctx.expanded && (ctx.cur_h - ctx.target_h).abs() < 2.0 && ctx.cur_h <= COMPACT_H + 2.0;
             let growing_w = ctx.target_w > ctx.cur_w + 1.0;
 
             let (omega_w, zeta_w, omega_h, zeta_h) = if !ctx.expanded
@@ -2063,12 +2156,13 @@ fn main() {
                 if compact_breathing {
                     ctx.vel_w = ctx.vel_w.clamp(-650.0, 650.0);
                 }
-                ctx.cur_w = (ctx.cur_w + ctx.vel_w * sub_dt).clamp(160.0, CANVAS_WIDTH as f64 - 4.0);
+                ctx.cur_w = (ctx.cur_w + ctx.vel_w * sub_dt).clamp(MIN_ISLAND_W, CANVAS_WIDTH as f64 - 4.0);
 
                 let acc_h =
                     (omega_h * omega_h) * (ctx.target_h - ctx.cur_h) - (2.0 * zeta_h * omega_h) * ctx.vel_h;
                 ctx.vel_h += acc_h * sub_dt;
-                ctx.cur_h = (ctx.cur_h + ctx.vel_h * sub_dt).clamp(COMPACT_H, CANVAS_HEIGHT as f64 - 2.0);
+                ctx.cur_h = (ctx.cur_h + ctx.vel_h * sub_dt)
+                    .clamp(MAXIMIZED_COMPACT_H, CANVAS_HEIGHT as f64 - 2.0);
             }
             animating_spring = true;
             needs_redraw = true;
@@ -2366,5 +2460,38 @@ mod hover_hit_tests {
         // Very corner of bounding box is transparent outside the pill arc -> outside
         assert!(!is_point_on_island(&ctx, x0 + 1.0, 2.0));
         assert!(!is_point_on_island(&ctx, cx, 40.0));
+    }
+
+    #[test]
+    fn maximized_window_shrinks_target_size_and_tightens_hitbox() {
+        let mut ctx = make_compact_ctx("notch", 300.0, false);
+        ctx.active_window_maximized = true;
+        update_target_size(&mut ctx);
+        assert_eq!(ctx.target_h, MAXIMIZED_COMPACT_H);
+        assert_eq!(ctx.target_w, MAXIMIZED_COMPACT_W_IDLE);
+
+        // Apply shrunk size and verify hit-test + input region stay tight around 22px height
+        ctx.cur_w = ctx.target_w;
+        ctx.cur_h = ctx.target_h;
+        let cx = CANVAS_WIDTH as f32 * 0.5;
+        assert!(is_point_on_island(&ctx, cx, 11.0));
+        assert!(!is_point_on_island(&ctx, cx, 23.5));
+        assert!(!is_point_on_island(&ctx, cx - 80.0, 11.0));
+        let (iw, ih) = compute_input_region_size(&ctx);
+        assert_eq!(ih, MAXIMIZED_COMPACT_H as i32);
+        assert!(iw < MAXIMIZED_COMPACT_W_IDLE as i32);
+
+        // Expanding still restores full expanded size even while a window is maximized
+        ctx.expanded = true;
+        update_target_size(&mut ctx);
+        assert_eq!(ctx.target_w, EXPANDED_W);
+        assert!(ctx.target_h > 150.0);
+
+        // Turning off shrink_on_maximize restores full compact size immediately
+        ctx.expanded = false;
+        ctx.app_state.shrink_on_maximize = false;
+        update_target_size(&mut ctx);
+        assert_eq!(ctx.target_h, COMPACT_H);
+        assert_eq!(ctx.target_w, ctx.dynamic_compact_w);
     }
 }

@@ -13,11 +13,17 @@ use crate::state::{
     format_compact_idle_summary, is_english, resolve_accent_palette, AppState, M3Palette,
 };
 use crate::sysinfo::{CpuTracker, SystemMetrics};
+use crate::weather::WeatherSnapshot;
 
 pub const CANVAS_WIDTH: i32 = 880;
 pub const CANVAS_HEIGHT: i32 = 420;
 
 pub const COMPACT_H: f64 = 38.0;
+pub const MAXIMIZED_COMPACT_H: f64 = 22.0;
+pub const MAXIMIZED_COMPACT_W_IDLE: f64 = 114.0;
+pub const MAXIMIZED_COMPACT_W_MEDIA: f64 = 148.0;
+pub const MAXIMIZED_COMPACT_W_EYES: f64 = 118.0;
+pub const MIN_ISLAND_W: f64 = 96.0;
 pub const IDLE_EYES_COMPACT_W: f64 = 184.0;
 pub const IDLE_EYES_DELAY_SECS: f64 = 5.0;
 pub const VOL_OSD_W: f64 = 370.0;
@@ -223,13 +229,15 @@ pub struct RuntimeContext {
     pub play_morph: f32,
     pub seek_wave_amp: f32,
 
-    // Clock & Prayer
+    // Clock, Prayer & Weather
     pub clock_str: String,
     pub prayer_schedule: PrayerSchedule,
     pub next_prayer_summary: String,
     pub prayer_region_options: Vec<PrayerRegion>,
     pub prayer_selected_idx: usize,
     pub last_notified_prayer: String,
+    pub weather: WeatherSnapshot,
+    pub last_weather_seq: u64,
 
     // Notifications
     pub active_notif_toast: Option<IslandNotification>,
@@ -280,6 +288,9 @@ pub struct RuntimeContext {
     pub idle_eyes: IdleEyesState,
     pub idle_inactivity_secs: f64,
     pub idle_eyes_blend: f32,
+
+    // Automatically shrink compact notch/island when a window on the primary monitor is maximized/fullscreen
+    pub active_window_maximized: bool,
 }
 
 impl RuntimeContext {
@@ -306,6 +317,7 @@ impl RuntimeContext {
             en,
         );
         let notif_history = app_state.notifications.clone();
+        let initial_weather = WeatherSnapshot::initial(prayer_schedule.city.clone());
         Self {
             app_state,
             expanded: false,
@@ -371,6 +383,8 @@ impl RuntimeContext {
             prayer_region_options,
             prayer_selected_idx: 0,
             last_notified_prayer: String::new(),
+            weather: initial_weather,
+            last_weather_seq: 0,
             active_notif_toast: None,
             notif_toast_remaining: 0.0,
             notif_toast_total: 5.0,
@@ -410,6 +424,7 @@ impl RuntimeContext {
             idle_eyes: IdleEyesState::default(),
             idle_inactivity_secs: 0.0,
             idle_eyes_blend: 0.0,
+            active_window_maximized: false,
         }
     }
 
@@ -433,6 +448,11 @@ impl RuntimeContext {
         self.app_state.idle_eyes_enabled
             && self.is_completely_idle()
             && self.idle_inactivity_secs >= IDLE_EYES_DELAY_SECS
+    }
+
+    /// True when the compact island should shrink to mini mode so it doesn't obstruct a maximized window's tabs/header.
+    pub fn is_maximized_compact(&self) -> bool {
+        self.app_state.shrink_on_maximize && self.active_window_maximized && !self.expanded
     }
 
     /// True when compact bar width should use the compact cute-eyes pill width.
@@ -507,10 +527,10 @@ impl RuntimeContext {
             ActiveTab::Media => {
                 if self.app_state.resolved_theme() == crate::state::UiTheme::Classic {
                     198.0
-                } else if self.cur_lyric.is_empty() {
-                    188.0
+                } else if !self.cached_media.has_player || self.cur_lyric.is_empty() {
+                    216.0
                 } else {
-                    266.0
+                    276.0
                 }
             }
             ActiveTab::Notif => {

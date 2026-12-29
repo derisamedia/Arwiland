@@ -570,6 +570,8 @@ pub struct AppState {
     pub prayer_enabled: bool,
     #[serde(default = "default_true")]
     pub idle_eyes_enabled: bool,
+    #[serde(default = "default_true")]
+    pub shrink_on_maximize: bool,
 }
 
 impl Default for AppState {
@@ -633,6 +635,7 @@ impl Default for AppState {
             language: default_language(),
             prayer_enabled: true,
             idle_eyes_enabled: true,
+            shrink_on_maximize: true,
         }
     }
 }

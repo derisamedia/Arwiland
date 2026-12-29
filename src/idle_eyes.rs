@@ -552,29 +552,30 @@ fn draw_blush_cheeks(
     lx: f32,
     rx: f32,
     cy: f32,
+    scale: f32,
     intensity: f32,
     op: f32,
 ) {
     let a_outer = (52.0 * intensity).round().clamp(0.0, 255.0) as u8;
     let a_inner = (132.0 * intensity).round().clamp(0.0, 255.0) as u8;
-    for ex in [lx - 11.2, rx + 11.2] {
-        let by = cy + 6.2;
+    for ex in [lx - 11.2 * scale, rx + 11.2 * scale] {
+        let by = cy + 6.2 * scale;
         fill_round_rect(
             pixmap,
-            ex - 4.8,
-            by - 2.5,
-            9.6,
-            5.0,
-            2.5,
+            ex - 4.8 * scale,
+            by - 2.5 * scale,
+            9.6 * scale,
+            5.0 * scale,
+            2.5 * scale,
             alpha_scale((255, 118, 162, a_outer), op),
         );
         fill_round_rect(
             pixmap,
-            ex - 3.2,
-            by - 1.5,
-            6.4,
-            3.0,
-            1.5,
+            ex - 3.2 * scale,
+            by - 1.5 * scale,
+            6.4 * scale,
+            3.0 * scale,
+            1.5 * scale,
             alpha_scale((255, 138, 178, a_inner), op),
         );
     }
@@ -714,20 +715,28 @@ fn draw_sleepy_eye(
     cx: f32,
     cy: f32,
     w: f32,
+    scale: f32,
     open_frac: f32,
     eye_rgb: (u8, u8, u8),
     glow_rgb: (u8, u8, u8),
     op: f32,
 ) {
     let hw = w * 0.5;
-    let cup_h = (8.2 * open_frac.clamp(0.18, 1.0)).max(2.2);
-    let lid_y = cy - 0.5;
+    let cup_h = (8.2 * scale * open_frac.clamp(0.18, 1.0)).max(2.0);
+    let lid_y = cy - 0.5 * scale;
     let bot_y = lid_y + cup_h;
 
     let mut pb = PathBuilder::new();
-    pb.move_to(cx - hw, lid_y + 1.0);
-    pb.quad_to(cx, lid_y - 0.8, cx + hw, lid_y + 1.0);
-    pb.cubic_to(cx + hw, bot_y + 1.6, cx - hw, bot_y + 1.6, cx - hw, lid_y + 1.0);
+    pb.move_to(cx - hw, lid_y + 1.0 * scale);
+    pb.quad_to(cx, lid_y - 0.8 * scale, cx + hw, lid_y + 1.0 * scale);
+    pb.cubic_to(
+        cx + hw,
+        bot_y + 1.6 * scale,
+        cx - hw,
+        bot_y + 1.6 * scale,
+        cx - hw,
+        lid_y + 1.0 * scale,
+    );
     pb.close();
     let Some(path) = pb.finish() else {
         return;
@@ -782,11 +791,13 @@ fn draw_sleeping_arc(
 }
 
 /// Draws floating little sleepy "z" / "Z" strokes drifting gently upward on the right side.
+#[allow(clippy::too_many_arguments)]
 fn draw_sleepy_zs(
     pixmap: &mut Pixmap,
     origin_x: f32,
     origin_y: f32,
     t: f32,
+    scale: f32,
     count: usize,
     rgb: (u8, u8, u8),
     op: f32,
@@ -795,9 +806,9 @@ fn draw_sleepy_zs(
     for i in 0..count {
         let phase = ((t * 0.52 + i as f32 / count as f32) % 1.0).clamp(0.0, 1.0);
         let fade = (phase * PI).sin().clamp(0.0, 1.0);
-        let zx = origin_x + phase * 8.5 + (phase * 4.5).sin() * 1.5;
-        let zy = origin_y - phase * 12.0;
-        let sz = 1.9 + phase * 1.9;
+        let zx = origin_x + (phase * 8.5 + (phase * 4.5).sin() * 1.5) * scale;
+        let zy = origin_y - phase * 12.0 * scale;
+        let sz = (1.9 + phase * 1.9) * scale;
 
         let mut pb = PathBuilder::new();
         pb.move_to(zx - sz, zy - sz);
@@ -809,7 +820,7 @@ fn draw_sleepy_zs(
             let col = alpha_scale((rgb.0, rgb.1, rgb.2, a), op);
             let paint = paint_rgba(col.0, col.1, col.2, col.3);
             let st = Stroke {
-                width: 1.35 + phase * 0.25,
+                width: ((1.35 + phase * 0.25) * scale).max(0.95),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -907,6 +918,7 @@ fn draw_heart_eye(
 }
 
 /// Renders the cute animated idle eyes centered inside the compact island bar.
+/// `scale` smoothly scales the eyes down (`~0.58`) when the compact bar shrinks in maximized-window mode.
 /// Works seamlessly across Material 3, Material 3 Glass, and Classic themes.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_idle_eyes(
@@ -915,6 +927,7 @@ pub fn draw_idle_eyes(
     inner_left: f32,
     inner_right: f32,
     center_y: f32,
+    scale: f32,
     accent_rgb: (u8, u8, u8),
     is_classic: bool,
     unread_notif_count: usize,
@@ -925,14 +938,16 @@ pub fn draw_idle_eyes(
         return;
     }
 
+    let s = scale.clamp(0.52, 1.0);
     let cx = (inner_left + inner_right) * 0.5;
-    let avail_w = (inner_right - inner_left).max(40.0);
-    let max_gx = ((avail_w - 64.0) * 0.32).clamp(4.0, 12.0);
+    let avail_w = (inner_right - inner_left).max(32.0);
+    let max_gx = ((avail_w - 64.0 * s) * 0.32).clamp(3.0 * s, 12.0 * s);
     let gx = eyes.gaze_x * max_gx;
-    let gy = eyes.gaze_y * 2.6;
+    let gy = eyes.gaze_y * 2.6 * s;
 
     let t = eyes.anim_time as f32;
     let enter_scale = pop_scale(eyes.mood_enter);
+    let es = enter_scale * s;
 
     // Gentle living breathing / happy bounce / drowsy nodding off
     let bob_y = match eyes.mood {
@@ -942,14 +957,14 @@ pub fn draw_idle_eyes(
         EyeMood::Sleeping => (t * 1.05).sin() * 1.1 + 1.0,
         EyeMood::Love => -(eyes.mood_elapsed as f32 * 4.2).sin().abs() * 1.0,
         _ => (t * 1.9).sin() * 0.45,
-    };
+    } * s;
 
     let face_cx = cx + gx;
     let face_cy = center_y + gy + bob_y;
 
     // Subtle 3D curved-visor perspective shift when looking left/right
     let look = eyes.gaze_x.clamp(-1.0, 1.0);
-    let half_sep = (15.2 - look.abs() * 1.1).max(12.5);
+    let half_sep = (15.2 - look.abs() * 1.1).max(12.5) * s;
     let lx = face_cx - half_sep;
     let rx = face_cx + half_sep;
     let l_persp = 1.0 - look * 0.07;
@@ -970,8 +985,8 @@ pub fn draw_idle_eyes(
                 pixmap,
                 lx,
                 face_cy,
-                12.0 * l_persp * enter_scale,
-                16.4 * enter_scale,
+                12.0 * l_persp * es,
+                16.4 * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -983,8 +998,8 @@ pub fn draw_idle_eyes(
                 pixmap,
                 rx,
                 face_cy,
-                12.0 * r_persp * enter_scale,
-                16.4 * enter_scale,
+                12.0 * r_persp * es,
+                16.4 * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -994,18 +1009,18 @@ pub fn draw_idle_eyes(
             );
         }
         EyeMood::Happy => {
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 1.0 * eyes.mood_enter, op);
-            draw_happy_arc(pixmap, lx, face_cy, 1.08 * enter_scale, eye_rgb, glow_rgb, op);
-            draw_happy_arc(pixmap, rx, face_cy, 1.08 * enter_scale, eye_rgb, glow_rgb, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 1.0 * eyes.mood_enter, op);
+            draw_happy_arc(pixmap, lx, face_cy, 1.08 * es, eye_rgb, glow_rgb, op);
+            draw_happy_arc(pixmap, rx, face_cy, 1.08 * es, eye_rgb, glow_rgb, op);
         }
         EyeMood::Pleased => {
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.85 * eyes.mood_enter, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.85 * eyes.mood_enter, op);
             draw_pleased_eye(
                 pixmap,
                 lx,
                 face_cy,
-                13.2 * l_persp * enter_scale,
-                15.6 * enter_scale,
+                13.2 * l_persp * es,
+                15.6 * es,
                 eye_rgb,
                 glow_rgb,
                 op,
@@ -1014,22 +1029,22 @@ pub fn draw_idle_eyes(
                 pixmap,
                 rx,
                 face_cy,
-                13.2 * r_persp * enter_scale,
-                15.6 * enter_scale,
+                13.2 * r_persp * es,
+                15.6 * es,
                 eye_rgb,
                 glow_rgb,
                 op,
             );
         }
         EyeMood::WinkLeft => {
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.72 * eyes.mood_enter, op);
-            draw_wink_eye(pixmap, lx, face_cy + 0.4, true, 1.08 * enter_scale, eye_rgb, glow_rgb, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.72 * eyes.mood_enter, op);
+            draw_wink_eye(pixmap, lx, face_cy + 0.4 * s, true, 1.08 * es, eye_rgb, glow_rgb, op);
             draw_capsule_eye(
                 pixmap,
                 rx,
                 face_cy,
-                12.2 * enter_scale,
-                16.6 * enter_scale,
+                12.2 * es,
+                16.6 * es,
                 1.0,
                 eye_rgb,
                 glow_rgb,
@@ -1039,13 +1054,13 @@ pub fn draw_idle_eyes(
             );
         }
         EyeMood::WinkRight => {
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.72 * eyes.mood_enter, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.72 * eyes.mood_enter, op);
             draw_capsule_eye(
                 pixmap,
                 lx,
                 face_cy,
-                12.2 * enter_scale,
-                16.6 * enter_scale,
+                12.2 * es,
+                16.6 * es,
                 1.0,
                 eye_rgb,
                 glow_rgb,
@@ -1053,21 +1068,21 @@ pub fn draw_idle_eyes(
                 eyes.gaze_y,
                 op,
             );
-            draw_wink_eye(pixmap, rx, face_cy + 0.4, false, 1.08 * enter_scale, eye_rgb, glow_rgb, op);
+            draw_wink_eye(pixmap, rx, face_cy + 0.4 * s, false, 1.08 * es, eye_rgb, glow_rgb, op);
         }
         EyeMood::Curious => {
             let left_big = look <= 0.0;
             let (lw, lh, ly, rw, rh, ry) = if left_big {
-                (13.0, 17.4, -0.8, 10.8, 11.8, 1.4)
+                (13.0, 17.4, -0.8 * s, 10.8, 11.8, 1.4 * s)
             } else {
-                (10.8, 11.8, 1.4, 13.0, 17.4, -0.8)
+                (10.8, 11.8, 1.4 * s, 13.0, 17.4, -0.8 * s)
             };
             draw_capsule_eye(
                 pixmap,
                 lx,
                 face_cy + ly,
-                lw * enter_scale,
-                lh * enter_scale,
+                lw * es,
+                lh * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -1079,8 +1094,8 @@ pub fn draw_idle_eyes(
                 pixmap,
                 rx,
                 face_cy + ry,
-                rw * enter_scale,
-                rh * enter_scale,
+                rw * es,
+                rh * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -1094,48 +1109,82 @@ pub fn draw_idle_eyes(
             let pulse_r = 1.0 + (t * 6.5 + 1.1).sin() * 0.09;
             let star_rgb = mix_rgb((255, 250, 215), eye_rgb, 0.35);
             let star_glow = (255, 224, 120);
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.65 * eyes.mood_enter, op);
-            draw_sparkle_star(pixmap, lx, face_cy, 8.8 * enter_scale * pulse_l, star_rgb, star_glow, op);
-            draw_sparkle_star(pixmap, rx, face_cy, 8.8 * enter_scale * pulse_r, star_rgb, star_glow, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.65 * eyes.mood_enter, op);
+            draw_sparkle_star(pixmap, lx, face_cy, 8.8 * es * pulse_l, star_rgb, star_glow, op);
+            draw_sparkle_star(pixmap, rx, face_cy, 8.8 * es * pulse_r, star_rgb, star_glow, op);
             // Tiny twinkling side sparkles
-            let mini_l = (0.5 + 0.5 * (t * 8.0).sin()) * 2.6 * enter_scale;
-            let mini_r = (0.5 + 0.5 * (t * 8.0 + 2.2).sin()) * 2.6 * enter_scale;
+            let mini_l = (0.5 + 0.5 * (t * 8.0).sin()) * 2.6 * es;
+            let mini_r = (0.5 + 0.5 * (t * 8.0 + 2.2).sin()) * 2.6 * es;
             if mini_l > 0.7 {
-                draw_sparkle_star(pixmap, lx - 10.5, face_cy - 6.2, mini_l, (255, 255, 240), star_glow, op * 0.85);
+                draw_sparkle_star(
+                    pixmap,
+                    lx - 10.5 * s,
+                    face_cy - 6.2 * s,
+                    mini_l,
+                    (255, 255, 240),
+                    star_glow,
+                    op * 0.85,
+                );
             }
             if mini_r > 0.7 {
-                draw_sparkle_star(pixmap, rx + 10.5, face_cy - 6.2, mini_r, (255, 255, 240), star_glow, op * 0.85);
+                draw_sparkle_star(
+                    pixmap,
+                    rx + 10.5 * s,
+                    face_cy - 6.2 * s,
+                    mini_r,
+                    (255, 255, 240),
+                    star_glow,
+                    op * 0.85,
+                );
             }
         }
         EyeMood::Love => {
             // Double-beat lub-dub heart pulse
             let beat = (t * 5.2).sin().max(0.0).powi(3) * 0.14;
             let heart_rgb = (255, 112, 158);
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.95 * eyes.mood_enter, op);
-            draw_heart_eye(pixmap, lx, face_cy, 13.4 * enter_scale * (1.0 + beat), heart_rgb, op);
-            draw_heart_eye(pixmap, rx, face_cy, 13.4 * enter_scale * (1.0 + beat), heart_rgb, op);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.95 * eyes.mood_enter, op);
+            draw_heart_eye(pixmap, lx, face_cy, 13.4 * es * (1.0 + beat), heart_rgb, op);
+            draw_heart_eye(pixmap, rx, face_cy, 13.4 * es * (1.0 + beat), heart_rgb, op);
         }
         EyeMood::Sleepy => {
             let droop = 1.0 - eyes.drowsiness * 0.38;
             let sleepy_open = (droop * (1.0 - eyes.blink_closed * 0.86)).clamp(0.14, 1.0);
-            draw_sleepy_eye(pixmap, lx, face_cy, 12.6 * enter_scale, sleepy_open, eye_rgb, glow_rgb, op);
-            draw_sleepy_eye(pixmap, rx, face_cy, 12.6 * enter_scale, sleepy_open, eye_rgb, glow_rgb, op);
-            draw_sleepy_zs(pixmap, rx + 13.5, face_cy + 1.8, t, 2, eye_rgb, op * eyes.mood_enter);
+            draw_sleepy_eye(pixmap, lx, face_cy, 12.6 * es, s, sleepy_open, eye_rgb, glow_rgb, op);
+            draw_sleepy_eye(pixmap, rx, face_cy, 12.6 * es, s, sleepy_open, eye_rgb, glow_rgb, op);
+            draw_sleepy_zs(
+                pixmap,
+                rx + 13.5 * s,
+                face_cy + 1.8 * s,
+                t,
+                s,
+                2,
+                eye_rgb,
+                op * eyes.mood_enter,
+            );
         }
         EyeMood::Sleeping => {
             let breath = 1.0 + (t * 1.05).sin() * 0.035;
-            draw_blush_cheeks(pixmap, lx, rx, face_cy, 0.36 * eyes.mood_enter, op);
-            draw_sleeping_arc(pixmap, lx, face_cy, 1.04 * enter_scale * breath, eye_rgb, glow_rgb, op);
-            draw_sleeping_arc(pixmap, rx, face_cy, 1.04 * enter_scale * breath, eye_rgb, glow_rgb, op);
-            draw_sleepy_zs(pixmap, rx + 13.5, face_cy + 2.4, t, 3, eye_rgb, op * eyes.mood_enter);
+            draw_blush_cheeks(pixmap, lx, rx, face_cy, s, 0.36 * eyes.mood_enter, op);
+            draw_sleeping_arc(pixmap, lx, face_cy, 1.04 * es * breath, eye_rgb, glow_rgb, op);
+            draw_sleeping_arc(pixmap, rx, face_cy, 1.04 * es * breath, eye_rgb, glow_rgb, op);
+            draw_sleepy_zs(
+                pixmap,
+                rx + 13.5 * s,
+                face_cy + 2.4 * s,
+                t,
+                s,
+                3,
+                eye_rgb,
+                op * eyes.mood_enter,
+            );
         }
         EyeMood::Surprised => {
             draw_capsule_eye(
                 pixmap,
                 lx,
                 face_cy,
-                13.0 * enter_scale,
-                18.0 * enter_scale,
+                13.0 * es,
+                18.0 * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -1147,8 +1196,8 @@ pub fn draw_idle_eyes(
                 pixmap,
                 rx,
                 face_cy,
-                13.0 * enter_scale,
-                18.0 * enter_scale,
+                13.0 * es,
+                18.0 * es,
                 blink_open,
                 eye_rgb,
                 glow_rgb,
@@ -1160,21 +1209,21 @@ pub fn draw_idle_eyes(
     }
 
     // Subtle glowing unread-notification indicator dot on the far right edge if unread > 0
-    if unread_notif_count > 0 && inner_right - (rx + 12.0) >= 12.0 {
-        let dot_x = inner_right - 4.0;
+    if unread_notif_count > 0 && inner_right - (rx + 12.0 * s) >= 8.0 {
+        let dot_x = inner_right - 3.5;
         let pulse = 0.72 + 0.28 * (t * 3.0).sin();
         fill_circle(
             pixmap,
             dot_x,
             center_y,
-            5.0,
+            (5.0 * s).max(3.2),
             alpha_scale((accent_rgb.0, accent_rgb.1, accent_rgb.2, (54.0 * pulse) as u8), op),
         );
         fill_circle(
             pixmap,
             dot_x,
             center_y,
-            2.7,
+            (2.7 * s).max(2.0),
             alpha_scale((accent_rgb.0, accent_rgb.1, accent_rgb.2, 245), op),
         );
     }
