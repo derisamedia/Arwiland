@@ -3851,15 +3851,15 @@ fn draw_map_pin_icon(
     fill_circle(pixmap, cx, cy - 1.3, 1.35, hole_col);
 }
 
-/// Crisp circular refresh arrow icon for Weather refresh button.
+/// Crisp Material Symbols `refresh` icon (275° clockwise arc with tangent-aligned filled arrowhead).
 fn draw_refresh_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: (u8, u8, u8, u8)) {
-    let r = 4.3f32;
+    let r = 4.6f32;
+    let start_deg = 42.0f32;
+    let end_deg = 318.0f32;
+    let segs = 24usize;
     let mut pb = PathBuilder::new();
-    let segs = 16usize;
-    let a0 = -35.0f32;
-    let a1 = 250.0f32;
     for i in 0..=segs {
-        let rad = (a0 + (a1 - a0) * (i as f32 / segs as f32)).to_radians();
+        let rad = (start_deg + (end_deg - start_deg) * (i as f32 / segs as f32)).to_radians();
         let px = cx + r * rad.cos();
         let py = cy + r * rad.sin();
         if i == 0 {
@@ -3868,20 +3868,33 @@ fn draw_refresh_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: (u8, u8, u8, u8
             pb.line_to(px, py);
         }
     }
+    let paint = paint_rgba(col.0, col.1, col.2, col.3);
     if let Some(path) = pb.finish() {
-        let paint = paint_rgba(col.0, col.1, col.2, col.3);
         let st = Stroke {
-            width: 1.45,
+            width: 1.5,
             line_cap: LineCap::Round,
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
     }
-    // Arrowhead at top-right of arc
-    let tip_x = cx + r * (-35.0f32).to_radians().cos();
-    let tip_y = cy + r * (-35.0f32).to_radians().sin();
-    draw_line(pixmap, tip_x + 0.3, tip_y - 2.6, tip_x + 0.4, tip_y + 0.4, 1.4, col);
-    draw_line(pixmap, tip_x - 2.5, tip_y + 0.3, tip_x + 0.4, tip_y + 0.4, 1.4, col);
+
+    // Crisp filled arrowhead aligned exactly with the clockwise tangent at `end_deg`
+    let end_rad = end_deg.to_radians();
+    let rx = end_rad.cos();
+    let ry = end_rad.sin();
+    let tx = -ry;
+    let ty = rx;
+    let ex = cx + r * rx;
+    let ey = cy + r * ry;
+
+    let mut ap = PathBuilder::new();
+    ap.move_to(ex + tx * 2.1, ey + ty * 2.1);
+    ap.line_to(ex - tx * 1.4 + rx * 2.3, ey - ty * 1.4 + ry * 2.3);
+    ap.line_to(ex - tx * 1.4 - rx * 2.3, ey - ty * 1.4 - ry * 2.3);
+    ap.close();
+    if let Some(arrow) = ap.finish() {
+        pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 /// Crisp mini up/down chevron for High/Low temperature pill.
@@ -4060,8 +4073,8 @@ fn draw_pixel_weather_icon(
             draw_pixel_cloud_shape(pixmap, cx - 2.2 * s, cy + 4.8 * s, s * 0.96, (242, 247, 255), (206, 220, 242), op);
         }
         WeatherCondition::PartlyCloudyNight => {
-            draw_pixel_moon(pixmap, cx + 6.5 * s, cy - 6.8 * s, s * 0.72, op);
-            draw_pixel_cloud_shape(pixmap, cx - 2.2 * s, cy + 5.0 * s, s * 0.96, (226, 234, 250), (186, 198, 224), op);
+            draw_pixel_moon(pixmap, cx - 2.0 * s, cy + 1.0 * s, s * 1.08, op);
+            draw_pixel_cloud_shape(pixmap, cx - 3.0 * s, cy + 5.5 * s, s * 0.90, (244, 246, 250), (218, 224, 236), op);
         }
         WeatherCondition::Cloudy => {
             draw_pixel_cloud_shape(pixmap, cx + 5.8 * s, cy - 4.2 * s, s * 0.76, (176, 194, 218), (146, 166, 194), op);
@@ -4121,6 +4134,14 @@ fn draw_pixel_weather_icon(
     }
 }
 
+/// Builds the exact geometric Google Pixel Weather Material You tilted capsule/pill silhouette
+/// (pure symmetrical stadium rotated -42° with exact circular ends and parallel sides).
+fn pixel_weather_pill_path(cx: f32, cy: f32, pill_w: f32, pill_h: f32) -> Option<Path> {
+    let base = rounded_rect_path(-pill_w * 0.5, -pill_h * 0.5, pill_w, pill_h, pill_h * 0.5)?;
+    let xf = Transform::from_rotate(-42.0).post_translate(cx, cy);
+    base.transform(xf)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_m3_pixel_weather_card(
     pixmap: &mut Pixmap,
@@ -4141,13 +4162,73 @@ fn draw_m3_pixel_weather_card(
     // Flat Material 3 Expressive tonal surface matching the active theme (opaque in M3, pure transparent in M3 Glass)
     fill_m3_surface_rect(pixmap, x, y, w, h, 20.0, m3.surface_low, gt.surface_low_a, op, gt.shell_bg);
 
-    let px = x + 14.0;
-    let pw = (w - 28.0).max(120.0);
+    // -------------------------------------------------------------------------
+    // LEFT HERO: Exact Symmetrical Google Pixel Weather Tilted Pill
+    // -------------------------------------------------------------------------
+    let pill_cx = x + 76.0;
+    let pill_cy = y + h * 0.5;
+    let pill_h = (h * 0.605).min(98.0);
+    let pill_w = pill_h * 1.35;
+    if let Some(pill_path) = pixel_weather_pill_path(pill_cx, pill_cy, pill_w, pill_h) {
+        let col = alpha_scale(rgba_u8(m3.primary_container, gt.container_a), op);
+        let paint = if op >= 0.995 {
+            if let Some(dst) = gt.card_bg {
+                let c = composite_over(col, dst);
+                paint_rgba_src(c.0, c.1, c.2, c.3)
+            } else {
+                paint_rgba(col.0, col.1, col.2, col.3)
+            }
+        } else {
+            paint_rgba(col.0, col.1, col.2, col.3)
+        };
+        pixmap.fill_path(&pill_path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
 
-    // 1. TOP ROW: Location Pill (left) + High/Low Chip & Refresh Circle Button (right)
-    let top_cy = y + 21.0;
+    // Layered Pixel Weather icon nestled neatly in the bottom-left semicircle of the tilted pill
+    draw_pixel_weather_icon(
+        pixmap,
+        pill_cx - 21.0,
+        pill_cy + 19.0,
+        0.88,
+        weather.condition,
+        op,
+    );
+
+    // Crisp Pixel Temperature numeral neatly framed in the upper-right half of the tilted pill
+    let temp_txt = if weather.fetched_ok {
+        format!("{:.0}°", weather.temp_c.round())
+    } else {
+        "--°".to_string()
+    };
+    let temp_sz = 38.0f32;
+    let temp_w = fonts.measure_width(&temp_txt, temp_sz, true);
+    fonts.draw_text_centered_y(
+        pixmap,
+        pill_cx + 12.0 - temp_w * 0.5,
+        pill_cy - 14.0,
+        &temp_txt,
+        temp_sz,
+        true,
+        alpha_scale(
+            rgba_u8(
+                m3.on_primary_container,
+                if weather.fetched_ok { 255 } else { 185 },
+            ),
+            op,
+        ),
+        None,
+    );
+
+    // -------------------------------------------------------------------------
+    // RIGHT SIDE: Location, Refresh, Condition/Metrics, & 3 Flat Hourly Capsules
+    // -------------------------------------------------------------------------
+    let rx = x + 150.0;
+    let rw = (x + w - rx - 14.0).max(120.0);
+
+    // 1. Top row aligned cleanly with upper visual edge of the tilted pill
+    let top_cy = y + 25.0;
     let ref_sz = 22.0f32;
-    let ref_r = HitRect::new(px + pw - ref_sz, top_cy - ref_sz * 0.5, ref_sz, ref_sz);
+    let ref_r = HitRect::new(rx + rw - ref_sz, top_cy - ref_sz * 0.5, ref_sz, ref_sz);
     let ref_hov = ref_r.contains(ctx.hover_x, ctx.hover_y);
     let (ref_bg, ref_a) = if ref_hov {
         (m3.surface_highest, gt.surface_highest_a)
@@ -4177,76 +4258,13 @@ fn draw_m3_pixel_weather_card(
     );
     hitmap.push(ref_r, UiAction::WeatherRefresh);
 
-    // High / Low pill next to refresh button when weather is loaded
-    let mut right_edge = ref_r.x - 6.0;
-    if weather.fetched_ok {
-        let hi_txt = format!("{:.0}°", weather.temp_max_c.round());
-        let lo_txt = format!("{:.0}°", weather.temp_min_c.round());
-        let hi_w = fonts.measure_width(&hi_txt, 10.4, true);
-        let lo_w = fonts.measure_width(&lo_txt, 10.4, true);
-        let hl_w = 10.0 + 7.0 + hi_w + 8.0 + 7.0 + lo_w + 10.0;
-        let hl_x = right_edge - hl_w;
-        fill_m3_surface_rect(
-            pixmap,
-            hl_x,
-            top_cy - 10.5,
-            hl_w,
-            21.0,
-            10.5,
-            m3.surface,
-            gt.surface_a,
-            op,
-            gt.card_bg,
-        );
-        let mut cx_hl = hl_x + 10.0;
-        draw_mini_temp_arrow(
-            pixmap,
-            cx_hl + 2.0,
-            top_cy,
-            true,
-            alpha_scale(rgba_u8(m3.primary, 250), op),
-        );
-        cx_hl += 7.0;
-        fonts.draw_text_centered_y(
-            pixmap,
-            cx_hl,
-            top_cy,
-            &hi_txt,
-            10.4,
-            true,
-            alpha_scale(rgba_u8(m3.on_surface, 250), op),
-            None,
-        );
-        cx_hl += hi_w + 8.0;
-        draw_mini_temp_arrow(
-            pixmap,
-            cx_hl + 2.0,
-            top_cy,
-            false,
-            alpha_scale(rgba_u8(m3.tertiary, 250), op),
-        );
-        cx_hl += 7.0;
-        fonts.draw_text_centered_y(
-            pixmap,
-            cx_hl,
-            top_cy,
-            &lo_txt,
-            10.4,
-            true,
-            alpha_scale(rgba_u8(m3.on_surface_variant, 245), op),
-            None,
-        );
-        right_edge = hl_x - 6.0;
-    }
-
-    // Location chip (city name from selected region)
-    let city_avail = (right_edge - px - 29.0).max(52.0);
-    let city_disp = fonts.truncate_to_width(&weather.city, 11.0, true, city_avail);
+    let city_max = (ref_r.x - rx - 6.0 - 29.0).max(48.0);
+    let city_disp = fonts.truncate_to_width(&weather.city, 11.0, true, city_max);
     let city_tw = fonts.measure_width(&city_disp, 11.0, true);
-    let loc_w = (city_tw + 29.0).min(right_edge - px);
+    let loc_w = (city_tw + 29.0).min(ref_r.x - rx - 6.0);
     fill_m3_surface_rect(
         pixmap,
-        px,
+        rx,
         top_cy - 10.5,
         loc_w,
         21.0,
@@ -4258,48 +4276,23 @@ fn draw_m3_pixel_weather_card(
     );
     draw_map_pin_icon(
         pixmap,
-        px + 11.0,
+        rx + 11.0,
         top_cy,
         alpha_scale(rgba_u8(m3.primary, 250), op),
         alpha_scale(rgba_u8(m3.surface, 255), op),
     );
     fonts.draw_text_centered_y(
         pixmap,
-        px + 19.0,
+        rx + 19.0,
         top_cy,
         &city_disp,
         11.0,
         true,
         alpha_scale(rgba_u8(m3.on_surface, 252), op),
-        Some(city_avail),
+        Some(city_max),
     );
 
-    // 2. HERO WEATHER ROW: Big Pixel Weather Icon + Giant Temperature + Condition & Details
-    let hero_cy = y + 69.0;
-    draw_pixel_weather_icon(pixmap, px + 26.0, hero_cy, 0.96, weather.condition, op);
-
-    let temp_x = px + 60.0;
-    let temp_txt = if weather.fetched_ok {
-        format!("{:.0}°", weather.temp_c.round())
-    } else {
-        "--°".to_string()
-    };
-    let temp_w = fonts.draw_text_centered_y(
-        pixmap,
-        temp_x,
-        hero_cy + 1.0,
-        &temp_txt,
-        36.0,
-        true,
-        alpha_scale(
-            rgba_u8(m3.on_surface, if weather.fetched_ok { 255 } else { 180 }),
-            op,
-        ),
-        None,
-    );
-
-    let info_x = temp_x + temp_w + 12.0;
-    let info_w = (px + pw - info_x).max(60.0);
+    // 2. Condition headline + High/Low & Feels-Like + Humidity/Wind/Rain
     let cond_txt = if weather.fetched_ok {
         weather.condition_label(en)
     } else if weather.loading {
@@ -4311,176 +4304,212 @@ fn draw_m3_pixel_weather_card(
     };
     fonts.draw_text_centered_y(
         pixmap,
-        info_x,
-        hero_cy - 13.0,
+        rx + 2.0,
+        y + 49.0,
         cond_txt,
-        13.6,
+        14.2,
         true,
         alpha_scale(rgba_u8(m3.on_surface, 255), op),
-        Some(info_w),
+        Some(rw - 2.0),
     );
 
-    let meta_line1 = if weather.fetched_ok {
-        if en {
-            format!(
-                "Feels {:.0}° • {}% • {:.0} km/h",
-                weather.feels_like_c.round(),
-                weather.humidity_pct,
-                weather.wind_kmh.round()
-            )
+    if weather.fetched_ok {
+        let hl_cy = y + 68.5;
+        let mut cx_hl = rx + 2.0;
+        let hi_txt = format!("{:.0}°", weather.temp_max_c.round());
+        let lo_txt = format!("{:.0}°", weather.temp_min_c.round());
+        draw_mini_temp_arrow(
+            pixmap,
+            cx_hl + 2.5,
+            hl_cy,
+            true,
+            alpha_scale(rgba_u8(m3.primary, 250), op),
+        );
+        cx_hl += 8.0;
+        let hi_w = fonts.draw_text_centered_y(
+            pixmap,
+            cx_hl,
+            hl_cy,
+            &hi_txt,
+            10.8,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface, 248), op),
+            None,
+        );
+        cx_hl += hi_w + 7.0;
+        draw_mini_temp_arrow(
+            pixmap,
+            cx_hl + 2.5,
+            hl_cy,
+            false,
+            alpha_scale(rgba_u8(m3.tertiary, 250), op),
+        );
+        cx_hl += 8.0;
+        let lo_w = fonts.draw_text_centered_y(
+            pixmap,
+            cx_hl,
+            hl_cy,
+            &lo_txt,
+            10.8,
+            true,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 242), op),
+            None,
+        );
+        cx_hl += lo_w + 7.0;
+        let feels = if en {
+            format!("• Feels {:.0}°", weather.feels_like_c.round())
         } else {
-            format!(
-                "Terasa {:.0}° • {}% • {:.0} km/j",
-                weather.feels_like_c.round(),
-                weather.humidity_pct,
-                weather.wind_kmh.round()
-            )
-        }
-    } else if weather.loading {
-        if en {
-            "Syncing local forecast".to_string()
-        } else {
-            "Menyinkronkan prakiraan lokal".to_string()
-        }
-    } else if en {
-        "Tap refresh to retry".to_string()
-    } else {
-        "Ketuk muat ulang untuk coba lagi".to_string()
-    };
-    fonts.draw_text_centered_y(
-        pixmap,
-        info_x,
-        hero_cy + 4.5,
-        &meta_line1,
-        10.6,
-        false,
-        alpha_scale(rgba_u8(m3.on_surface_variant, 240), op),
-        Some(info_w),
-    );
-
-    let meta_line2 = if weather.fetched_ok {
-        if weather.rain_prob_pct > 0 {
-            if en {
-                format!("Rain chance {}%", weather.rain_prob_pct)
-            } else {
-                format!("Peluang hujan {}%", weather.rain_prob_pct)
-            }
-        } else if !weather.last_updated_hm.is_empty() {
-            if en {
-                format!("Pixel Weather • {}", weather.last_updated_hm)
-            } else {
-                format!("Cuaca Lokal • {}", weather.last_updated_hm)
-            }
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-    if !meta_line2.is_empty() {
+            format!("• Terasa {:.0}°", weather.feels_like_c.round())
+        };
+        let rem_w = (rx + rw - cx_hl).max(20.0);
         fonts.draw_text_centered_y(
             pixmap,
-            info_x,
-            hero_cy + 19.0,
-            &meta_line2,
+            cx_hl,
+            hl_cy,
+            &feels,
+            10.4,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 232), op),
+            Some(rem_w),
+        );
+
+        let meta2 = if weather.rain_prob_pct > 0 {
+            if en {
+                format!(
+                    "{}% • {:.0} km/h • Rain {}%",
+                    weather.humidity_pct,
+                    weather.wind_kmh.round(),
+                    weather.rain_prob_pct
+                )
+            } else {
+                format!(
+                    "{}% • {:.0} km/j • Hujan {}%",
+                    weather.humidity_pct,
+                    weather.wind_kmh.round(),
+                    weather.rain_prob_pct
+                )
+            }
+        } else if en {
+            format!("Humidity {}% • {:.0} km/h", weather.humidity_pct, weather.wind_kmh.round())
+        } else {
+            format!("Lembap {}% • {:.0} km/j", weather.humidity_pct, weather.wind_kmh.round())
+        };
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 2.0,
+            y + 85.0,
+            &meta2,
             10.0,
             false,
             alpha_scale(rgba_u8(m3.primary, 225), op),
-            Some(info_w),
+            Some(rw - 2.0),
+        );
+    } else {
+        let sub = if weather.loading {
+            if en { "Syncing local forecast..." } else { "Menyinkronkan prakiraan..." }
+        } else if en {
+            "Tap refresh to retry"
+        } else {
+            "Ketuk muat ulang untuk coba lagi"
+        };
+        fonts.draw_text_centered_y(
+            pixmap,
+            rx + 2.0,
+            y + 69.0,
+            sub,
+            10.6,
+            false,
+            alpha_scale(rgba_u8(m3.on_surface_variant, 230), op),
+            Some(rw - 2.0),
         );
     }
 
-    // 3. BOTTOM ROW: 4 Flat Material 3 Pixel Weather Hourly Forecast Capsules
-    let row_y = y + h - 54.0;
-    let row_h = 43.0;
+    // 3. Bottom Right: 3 Compact Flat Material 3 Hourly Forecast Capsules
+    let row_y = y + h - 56.0;
+    let row_h = 44.0;
     if weather.fetched_ok && !weather.hourly.is_empty() {
-        let count = weather.hourly.len().min(4);
-        let c_gap = 6.0;
-        let cw = (pw - c_gap * (count as f32 - 1.0)) / count as f32;
+        let count = weather.hourly.len().min(3);
+        let c_gap = 5.0;
+        let cw = (rw - c_gap * (count as f32 - 1.0)) / count as f32;
         for (i, item) in weather.hourly.iter().take(count).enumerate() {
-            let cx_box = px + i as f32 * (cw + c_gap);
+            let cx_box = rx + i as f32 * (cw + c_gap);
             fill_m3_surface_rect(
                 pixmap,
                 cx_box,
                 row_y,
                 cw,
                 row_h,
-                13.5,
+                13.0,
                 m3.surface,
                 gt.surface_a,
                 op,
                 gt.card_bg,
             );
-            let hw = fonts.measure_width(&item.hour_label, 9.5, true);
+            let hw = fonts.measure_width(&item.hour_label, 9.2, true);
             fonts.draw_text_centered_y(
                 pixmap,
                 cx_box + (cw - hw) * 0.5,
-                row_y + 11.5,
+                row_y + 12.0,
                 &item.hour_label,
-                9.5,
+                9.2,
                 true,
                 alpha_scale(rgba_u8(m3.on_surface_variant, 232), op),
                 None,
             );
             let t_str = format!("{:.0}°", item.temp_c.round());
-            let tw = fonts.measure_width(&t_str, 12.2, true);
-            let icon_space = 15.0;
-            let content_w = icon_space + 4.0 + tw;
+            let tw = fonts.measure_width(&t_str, 11.8, true);
+            let icon_space = 13.5;
+            let content_w = icon_space + 3.5 + tw;
             let start_x = cx_box + (cw - content_w) * 0.5;
             draw_pixel_weather_icon(
                 pixmap,
                 start_x + icon_space * 0.5,
-                row_y + 29.0,
-                0.33,
+                row_y + 29.5,
+                0.30,
                 item.condition,
                 op,
             );
             fonts.draw_text_centered_y(
                 pixmap,
-                start_x + icon_space + 4.0,
-                row_y + 29.5,
+                start_x + icon_space + 3.5,
+                row_y + 30.0,
                 &t_str,
-                12.2,
+                11.8,
                 true,
                 alpha_scale(rgba_u8(m3.on_surface, 255), op),
                 None,
             );
         }
     } else {
-        // Clean flat Material 3 placeholder capsule while loading or offline
         fill_m3_surface_rect(
             pixmap,
-            px,
+            rx,
             row_y,
-            pw,
+            rw,
             row_h,
-            13.5,
+            13.0,
             m3.surface,
             gt.surface_a,
             op,
             gt.card_bg,
         );
         let hint = if weather.loading {
-            if en {
-                "Fetching hourly forecast via Open-Meteo..."
-            } else {
-                "Mengambil prakiraan per jam..."
-            }
+            if en { "Loading forecast..." } else { "Memuat prakiraan..." }
         } else if en {
-            "Play Spotify, Chrome, or VLC to auto-switch to Media"
+            "Play music to switch to Media"
         } else {
-            "Putar Spotify, Chrome, atau VLC untuk otomatis ke Media"
+            "Putar musik untuk ke Media"
         };
-        let hw = fonts.measure_width(hint, 10.6, false);
+        let hw = fonts.measure_width(hint, 10.2, false);
         fonts.draw_text_centered_y(
             pixmap,
-            px + ((pw - hw) * 0.5).max(10.0),
+            rx + ((rw - hw) * 0.5).max(8.0),
             row_y + row_h * 0.5,
             hint,
-            10.6,
+            10.2,
             false,
-            alpha_scale(rgba_u8(m3.on_surface_variant, 235), op),
-            Some(pw - 20.0),
+            alpha_scale(rgba_u8(m3.on_surface_variant, 230), op),
+            Some(rw - 16.0),
         );
     }
 }
