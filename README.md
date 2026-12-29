@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Ultra-Lightweight Dynamic Island &amp; Living Notch for Linux and Windows 10/11</strong><br>
-  <code>v0.0.6</code> | Linux &amp; Windows 10/11
+  <code>v0.0.6.1</code> | Linux &amp; Windows 10/11
 </p>
 
 **Arwiland** is a cross-platform *Dynamic Island* and *Living Notch* application powered by a native graphics renderer (`tiny-skia` + `fontdue`) with direct operating system integration via **X11 / D-Bus** on Linux and **Win32 / WinRT (SMTC & CoreAudio)** on Windows 10/11. Engineered for minimal memory footprint and smooth animations up to 144 Hz, Arwiland brings a dynamic media player and live weather dashboard, synchronized lyrics, animated **Idle Eyes**, automatic slim mode on maximized windows, live system telemetry, interactive Volume & Brightness OSD, notifications, productivity tools, and optional prayer schedules directly to the edge of your screen.

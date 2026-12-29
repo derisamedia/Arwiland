@@ -4951,42 +4951,6 @@ fn draw_pixel_cover_backdrop(
     }
 }
 
-/// Crisp minimal Cast / Audio Output icon for the Pixel top-right outlined pill.
-fn draw_pixel_cast_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: (u8, u8, u8, u8)) {
-    let paint = paint_rgba(col.0, col.1, col.2, col.3);
-    let st = Stroke {
-        width: 1.25,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-    // Screen frame (open bottom-left for cast arcs)
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 5.4, cy - 1.2);
-    pb.line_to(cx - 5.4, cy - 3.6);
-    pb.line_to(cx + 5.4, cy - 3.6);
-    pb.line_to(cx + 5.4, cy + 3.8);
-    pb.line_to(cx + 0.8, cy + 3.8);
-    if let Some(p) = pb.finish() {
-        pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
-    }
-    // 2 Quarter-circle cast signal arcs + corner dot
-    fill_circle(pixmap, cx - 4.7, cy + 3.3, 1.0, col);
-    let mut ap = PathBuilder::new();
-    ap.move_to(cx - 5.2, cy + 1.0);
-    ap.quad_to(cx - 2.4, cy + 1.0, cx - 2.4, cy + 3.8);
-    ap.move_to(cx - 5.2, cy - 1.1);
-    ap.quad_to(cx - 0.3, cy - 1.1, cx - 0.3, cy + 3.8);
-    if let Some(p) = ap.finish() {
-        let st_arc = Stroke {
-            width: 1.15,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&p, &paint, &st_arc, Transform::identity(), None);
-    }
-}
-
 /// Google Pixel Media Player squiggly wavy seekbar (white wavy active line, vertical pill thumb, clean flat track).
 #[allow(clippy::too_many_arguments)]
 fn draw_pixel_wavy_seekbar(
@@ -5206,7 +5170,7 @@ fn draw_page_media(
     let chip_w = if src_tr.is_empty() {
         34.0
     } else {
-        (26.0 + src_tw + 10.0).min(124.0)
+        (21.5 + src_tw + 10.5).min(124.0)
     };
     let chip_x = px + pw - chip_w;
     let chip_y = top_cy - pill_h * 0.5;
@@ -5237,28 +5201,30 @@ fn draw_page_media(
         pixmap.stroke_path(&outline_path, &paint, &st, Transform::identity(), None);
     }
     if src_tr.is_empty() {
-        draw_pixel_cast_icon(
+        draw_play_icon(
             pixmap,
-            chip_x + chip_w * 0.5,
+            chip_x + chip_w * 0.5 + 0.5,
             top_cy,
+            8.5,
             alpha_scale(rgba_u8(fg_primary, 242), op),
         );
     } else {
-        draw_pixel_cast_icon(
+        draw_play_icon(
             pixmap,
-            chip_x + 14.0,
+            chip_x + 12.5,
             top_cy,
+            8.5,
             alpha_scale(rgba_u8(fg_primary, 242), op),
         );
         fonts.draw_text_centered_y(
             pixmap,
-            chip_x + 24.0,
+            chip_x + 21.5,
             top_cy,
             &src_tr,
             9.8,
             true,
             alpha_scale(rgba_u8(fg_primary, 242), op),
-            Some(chip_w - 32.0),
+            Some(chip_w - 31.0),
         );
     }
 
