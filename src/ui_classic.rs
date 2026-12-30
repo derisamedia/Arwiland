@@ -1,5 +1,4 @@
 use chrono::Datelike;
-use std::f32::consts::PI;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Point,
     RadialGradient, SpreadMode, Stroke, Transform,
@@ -21,7 +20,8 @@ use crate::ui_renderer::{
     draw_header_action_icon, draw_island_hover_shadow, draw_line, draw_music_note_icon,
     draw_next_icon, draw_notif_category_icon, draw_pause_icon, draw_play_icon, draw_prev_icon,
     draw_sun_icon, draw_tab_icon, ease_in_out, fill_circle, fill_round_rect, format_sec_short,
-    notch_path, paint_rgba, paint_rgba_src, record_dirty_bounds, rounded_rect_path, stroke_circle,
+    notch_path, paint_rgba, paint_rgba_src, record_dirty_bounds, render_aeri_intro_dots,
+    render_aeri_karaoke_line, render_media_rolling_lyrics_aeri, rounded_rect_path, stroke_circle,
     FontEngine, HitRect, UiAction, UiHitMap,
 };
 
@@ -1075,139 +1075,42 @@ fn draw_compact_top_bar(
 
         if ctx.cur_lyric == "●  ●  ●" {
             let dots_w = 34.0;
-            let dx0 = (right_limit - dots_w).max(left_cursor);
-            for i in 0..3 {
-                let dx = dx0 + i as f32 * 13.0 + 4.0;
-                let active = i <= ctx.active_word_idx;
-                let r = if active { 3.3 } else { 2.6 };
-                let col = if active {
-                    (252, 252, 255, (245.0 * vis) as u8)
-                } else {
-                    (128, 128, 138, (110.0 * vis) as u8)
-                };
-                fill_circle(pixmap, dx, center_y + slide_in_y, r, col);
-            }
-        } else if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() {
-            let sp_w = fonts.measure_width(" ", lyr_size, true).max(3.8);
-            let mut total_w = 0.0f32;
-            let mut active_center = 0.0f32;
-            let mut word_pos: Vec<(usize, f32, f32)> = Vec::with_capacity(ctx.lyric_words.len());
-
-            for (idx, w_item) in ctx.lyric_words.iter().enumerate() {
-                let ww = fonts.measure_width(&w_item.text, lyr_size, true);
-                let rel_x = total_w;
-                if idx == ctx.active_word_idx {
-                    active_center = rel_x + ww * 0.5;
-                }
-                word_pos.push((idx, ww, rel_x));
-                total_w += ww;
-                if w_item.space_after {
-                    total_w += sp_w;
-                }
-            }
-
+            let dx0 = (right_limit - dots_w).max(left_cursor) + 4.0;
+            render_aeri_intro_dots(
+                pixmap,
+                dx0,
+                center_y + slide_in_y,
+                13.0,
+                3.1,
+                ctx,
+                (252, 252, 255),
+                (128, 128, 138),
+                vis,
+            );
+        } else {
             let safe_avail = (lyric_avail_w - 4.0).max(10.0);
-            let base_x = if total_w > safe_avail {
-                let max_sc = total_w - safe_avail;
-                let sc = (active_center - safe_avail * 0.45).clamp(0.0, max_sc);
-                left_cursor - sc
-            } else {
-                (right_limit - 2.0 - total_w).max(left_cursor)
-            };
-
-            let hi_col = (
+            let hi_rgb = (
                 ((ar * 0.25 + 0.75).min(1.0) * 255.0) as u8,
                 ((ag * 0.25 + 0.75).min(1.0) * 255.0) as u8,
                 ((ab * 0.25 + 0.75).min(1.0) * 255.0) as u8,
-                (255.0 * vis) as u8,
             );
-
-            for (idx, ww, rel_x) in word_pos {
-                let text = &ctx.lyric_words[idx].text;
-                let wx = base_x + rel_x;
-                if idx < ctx.active_word_idx {
-                    let col = if lyric_style == "cinema_glow" {
-                        (190, 194, 206, (145.0 * vis) as u8)
-                    } else {
-                        (246, 248, 255, (240.0 * vis) as u8)
-                    };
-                    fonts.draw_text_clipped(pixmap, wx, baseline, text, lyr_size, true, col, Some(lyric_clip));
-                } else if idx == ctx.active_word_idx {
-                    let bounce = if lyric_style == "word_bounce" {
-                        -2.2 * ((ctx.word_prog as f32) * PI).sin()
-                    } else {
-                        0.0
-                    };
-                    let wy = baseline + bounce;
-                    if lyric_style == "cinema_glow" {
-                        let gx0 = (wx - 4.0).max(lyric_clip.x);
-                        let gx1 = (wx + ww + 4.0).min(lyric_clip.x + lyric_clip.w);
-                        if gx1 > gx0 {
-                            fill_round_rect(
-                                pixmap,
-                                gx0,
-                                center_y - 9.0 + slide_in_y,
-                                gx1 - gx0,
-                                18.0,
-                                9.0,
-                                (acc.0, acc.1, acc.2, (42.0 * vis) as u8),
-                            );
-                        }
-                    }
-                    fonts.draw_text_clipped(
-                        pixmap,
-                        wx,
-                        wy,
-                        text,
-                        lyr_size,
-                        true,
-                        (170, 174, 186, (125.0 * vis) as u8),
-                        Some(lyric_clip),
-                    );
-                    let fill_w = if lyric_style == "cinema_glow" {
-                        ww + 1.5
-                    } else {
-                        (ww * (ctx.word_prog as f32).clamp(0.0, 1.0)) + 1.0
-                    };
-                    let word_clip = HitRect::new(
-                        wx.max(lyric_clip.x),
-                        lyric_clip.y,
-                        (wx + fill_w).min(lyric_clip.x + lyric_clip.w) - wx.max(lyric_clip.x),
-                        lyric_clip.h,
-                    );
-                    fonts.draw_text_clipped(pixmap, wx, wy, text, lyr_size, true, hi_col, Some(word_clip));
-                } else {
-                    let dim_a = if lyric_style == "cinema_glow" { 78.0 } else { 114.0 };
-                    fonts.draw_text_clipped(
-                        pixmap,
-                        wx,
-                        baseline,
-                        text,
-                        lyr_size,
-                        true,
-                        (172, 176, 190, (dim_a * vis) as u8),
-                        Some(lyric_clip),
-                    );
-                }
-            }
-        } else {
-            let cw_f = fonts.measure_width(&ctx.cur_lyric, lyr_size, true);
-            let safe_avail = (lyric_avail_w - 4.0).max(10.0);
-            let base_x = if cw_f > safe_avail {
-                let overflow = cw_f - safe_avail;
-                left_cursor - overflow * ctx.lyric_line_prog.clamp(0.0, 1.0) as f32
-            } else {
-                (right_limit - 2.0 - cw_f).max(left_cursor)
-            };
-            fonts.draw_text_clipped(
+            let dim_a = if lyric_style == "cinema_glow" { 86 } else { 122 };
+            render_aeri_karaoke_line(
                 pixmap,
-                base_x,
-                baseline,
-                &ctx.cur_lyric,
-                lyr_size,
+                fonts,
+                ctx,
+                &ctx.lyric_scroll_x,
+                left_cursor,
+                safe_avail,
                 true,
-                (250, 250, 255, (248.0 * vis) as u8),
-                Some(lyric_clip),
+                baseline,
+                lyr_size,
+                lyric_clip,
+                (172, 176, 190, dim_a),
+                (hi_rgb.0, hi_rgb.1, hi_rgb.2, 255),
+                (190, 194, 206, 152),
+                0.0,
+                vis,
             );
         }
     } else {
@@ -2278,7 +2181,6 @@ fn draw_page_media(
         let lpw = (left_w - 24.0).max(80.0);
         let lyr_top = vy + 6.0;
         let lyr_h = (lyr_card_h - 10.0).max(52.0);
-        let lyr_clip = HitRect::new(lpx, lyr_top, lpw, lyr_h);
 
         if ctx.cur_lyric.is_empty() {
             let empty_msg = if !ctx.cached_media.has_player {
@@ -2300,146 +2202,23 @@ fn draw_page_media(
                 Some(lpw),
             );
         } else {
-            let t = ctx.media_lyric_anim_prog.clamp(0.0, 1.0) as f32;
-            let ease = 1.0 - (1.0 - t).powi(4);
-
-            let prev_txt = ctx.prev_lyric.as_str();
-            let main_txt = ctx.cur_lyric.as_str();
-            let next_txt = ctx.next_lyric.as_str();
-
-            let y_prev = lyr_top + 13.0;
-            let y_main = lyr_top + 38.0;
-            let y_next = lyr_top + 61.0;
-            let sub_sz = 11.2f32;
-            let active_max_sz = if main_txt.chars().count() > 34 { 13.8 } else { 15.8 };
-
-            if t < 0.99 && !ctx.prev_prev_lyric.is_empty() {
-                let y_out = y_prev - 16.0 * ease;
-                let a = (110.0 * (1.0 - ease).powi(2) * lyrics_op) as u8;
-                let tr = fonts.truncate_to_width(&ctx.prev_prev_lyric, sub_sz, true, lpw);
-                fonts.draw_text_clipped(pixmap, lpx, y_out, &tr, sub_sz, true, (148, 150, 162, a), Some(lyr_clip));
-            }
-
-            if !prev_txt.is_empty() {
-                let from_sz = if prev_txt.chars().count() > 34 { 13.8 } else { 15.8 };
-                let sz = from_sz + (sub_sz - from_sz) * ease;
-                let r = (252.0 + (136.0 - 252.0) * ease) as u8;
-                let g = (252.0 + (138.0 - 252.0) * ease) as u8;
-                let b = (255.0 + (148.0 - 255.0) * ease) as u8;
-                let a = (242.0 + (112.0 - 242.0) * ease) as u8;
-                let yp = y_main + (y_prev - y_main) * ease;
-                let tr = fonts.truncate_to_width(prev_txt, sz, true, lpw);
-                fonts.draw_text_clipped(pixmap, lpx, yp, &tr, sz, true, alpha_scale((r, g, b, a), lyrics_op), Some(lyr_clip));
-            }
-
-            let main_sz = sub_sz + (active_max_sz - sub_sz) * ease;
-            let ym = y_next + (y_main - y_next) * ease;
-
-            if main_txt == "●  ●  ●" {
-                for i in 0..3 {
-                    let dx = lpx + 8.0 + i as f32 * 15.0;
-                    let active = i <= ctx.active_word_idx;
-                    fill_circle(
-                        pixmap,
-                        dx,
-                        ym - 5.0,
-                        if active { 4.0 } else { 3.1 },
-                        alpha_scale(if active { (252, 252, 255, 248) } else { (128, 130, 140, 110) }, lyrics_op),
-                    );
-                }
-            } else if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() {
-                let sp_w = fonts.measure_width(" ", main_sz, true).max(4.0);
-                let mut total_w = 0.0f32;
-                let mut active_center = 0.0f32;
-                let mut wpos = Vec::with_capacity(ctx.lyric_words.len());
-                for (idx, item) in ctx.lyric_words.iter().enumerate() {
-                    let ww = fonts.measure_width(&item.text, main_sz, true);
-                    if idx == ctx.active_word_idx {
-                        active_center = total_w + ww * 0.5;
-                    }
-                    wpos.push((idx, ww, total_w));
-                    total_w += ww + if item.space_after { sp_w } else { 0.0 };
-                }
-                let base_x = if total_w > lpw {
-                    lpx - (active_center - lpw * 0.4).clamp(0.0, total_w - lpw)
-                } else {
-                    lpx
-                };
-                let lyric_style = ctx.app_state.lyric_style.as_str();
-                for (idx, ww, rx_w) in wpos {
-                    let wx = base_x + rx_w;
-                    let txt = &ctx.lyric_words[idx].text;
-                    if idx < ctx.active_word_idx {
-                        let col = if lyric_style == "cinema_glow" {
-                            (200, 204, 218, 160)
-                        } else {
-                            (252, 252, 255, 250)
-                        };
-                        fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale(col, lyrics_op), Some(lyr_clip));
-                    } else if idx == ctx.active_word_idx {
-                        let bounce = if lyric_style == "word_bounce" {
-                            -2.2 * ((ctx.word_prog as f32) * PI).sin()
-                        } else {
-                            0.0
-                        };
-                        let wy = ym + bounce;
-                        if lyric_style == "cinema_glow" {
-                            let gx0 = (wx - 4.0).max(lyr_clip.x);
-                            let gx1 = (wx + ww + 4.0).min(lyr_clip.x + lyr_clip.w);
-                            if gx1 > gx0 {
-                                fill_round_rect(
-                                    pixmap,
-                                    gx0,
-                                    wy - 14.0,
-                                    gx1 - gx0,
-                                    19.0,
-                                    9.5,
-                                    alpha_scale((acc.0, acc.1, acc.2, 46), lyrics_op),
-                                );
-                            }
-                        }
-                        fonts.draw_text_clipped(pixmap, wx, wy, txt, main_sz, true, alpha_scale((118, 120, 132, 175), lyrics_op), Some(lyr_clip));
-                        let fw = if lyric_style == "cinema_glow" {
-                            ww + 1.5
-                        } else {
-                            (ww * (ctx.word_prog as f32).clamp(0.0, 1.0)) + 1.0
-                        };
-                        let wclip = HitRect::new(
-                            wx.max(lyr_clip.x),
-                            lyr_clip.y,
-                            (wx + fw).min(lyr_clip.x + lyr_clip.w) - wx.max(lyr_clip.x),
-                            lyr_clip.h,
-                        );
-                        fonts.draw_text_clipped(pixmap, wx, wy, txt, main_sz, true, alpha_scale((255, 255, 255, 255), lyrics_op), Some(wclip));
-                    } else {
-                        let dim_a = if lyric_style == "cinema_glow" { 102 } else { 176 };
-                        fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale((118, 120, 132, dim_a), lyrics_op), Some(lyr_clip));
-                    }
-                }
-            } else {
-                let mw = fonts.measure_width(main_txt, main_sz, true);
-                let base_x = if mw > lpw {
-                    lpx - (mw - lpw) * ctx.lyric_line_prog.clamp(0.0, 1.0) as f32
-                } else {
-                    lpx
-                };
-                fonts.draw_text_clipped(
-                    pixmap,
-                    base_x,
-                    ym,
-                    main_txt,
-                    main_sz,
-                    true,
-                    alpha_scale((252, 252, 255, 252), lyrics_op),
-                    Some(lyr_clip),
-                );
-            }
-
-            if !next_txt.is_empty() {
-                let yn = (y_next + 20.0) + (y_next - (y_next + 20.0)) * ease;
-                let tr = fonts.truncate_to_width(next_txt, sub_sz, true, lpw);
-                fonts.draw_text_clipped(pixmap, lpx, yn, &tr, sub_sz, true, alpha_scale((114, 116, 128, (108.0 * ease) as u8), lyrics_op), Some(lyr_clip));
-            }
+            render_media_rolling_lyrics_aeri(
+                pixmap,
+                fonts,
+                ctx,
+                lpx,
+                lyr_top,
+                lpw,
+                lyr_h,
+                14.0,
+                24.0,
+                (252, 252, 255),
+                (136, 138, 148),
+                (255, 255, 255),
+                (200, 204, 218),
+                (252, 252, 255),
+                lyrics_op,
+            );
         }
 
         // Compact mini-player strip beneath the lyrics card so playback stays controllable
@@ -3420,7 +3199,7 @@ fn draw_page_settings(
         alpha_scale((acc.0, acc.1, acc.2, 248), op),
         None,
     );
-    let ver_txt = concat!("v", env!("CARGO_PKG_VERSION"));
+    let ver_txt = "v0.0.6.2";
     fonts.draw_text_centered_y(
         pixmap,
         px + 2.0 + title_w + 8.0,

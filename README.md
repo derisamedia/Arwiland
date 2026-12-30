@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Ultra-Lightweight Dynamic Island &amp; Living Notch for Linux and Windows 10/11</strong><br>
-  <code>v0.0.6.1</code> | Linux &amp; Windows 10/11
+  <code>v0.0.6.2</code> | Linux &amp; Windows 10/11
 </p>
 
 **Arwiland** is a cross-platform *Dynamic Island* and *Living Notch* application powered by a native graphics renderer (`tiny-skia` + `fontdue`) with direct operating system integration via **X11 / D-Bus** on Linux and **Win32 / WinRT (SMTC & CoreAudio)** on Windows 10/11. Engineered for minimal memory footprint and smooth animations up to 144 Hz, Arwiland brings a dynamic media player and live weather dashboard, synchronized lyrics, animated **Idle Eyes**, automatic slim mode on maximized windows, live system telemetry, interactive Volume & Brightness OSD, notifications, productivity tools, and optional prayer schedules directly to the edge of your screen.
@@ -85,9 +85,9 @@
 
 ### 3. Dynamic Media Tab, Pixel Weather & Synchronized Lyrics
 - **Dynamic Idle Weather (Material 3 & Material 3 Glass)**: When no media player is active, the Media tab automatically displays a flat Google Pixel-style Weather card powered by Open-Meteo (current temperature, feels-like, daily high/low, humidity, wind speed, rain probability, custom flat geometric weather icons, manual refresh, and a 4-hour forecast strip synchronized with your selected city).
-- **Google Pixel-Style Full-Bleed Media Player**: When music is playing in **Material 3** or **Material 3 Glass**, the card transitions to a full-bleed high-resolution album cover with a uniform flat dark scrim, outlined output/source chip, large morphing Play/Pause squircle, single-row squiggly wavy seek bar, and seamless borderless 3-line rolling lyrics.
-- **System Media Controls**: Supports Spotify, Chrome, Firefox, VLC, and any player supporting MPRIS (Linux) or SMTC (Windows).
-- **12 Synchronized Lyrics Providers**: `Auto`, `Apple Music`, `YouLy Plus`, `SimpMusic`, `KuGou` (KRC), `NetEase`, `QQMusic`, `Deezer`, `LRCLIB`, `YT Captions`, `YT Subtitle`, and `YT Music`, complete with CJK script support (Japanese, Chinese, Korean), 3 lyrics styles (`Word Bounce`, `Sweep`, `Cinema Glow`), and millisecond sync *offset* adjustment.
+- **Google Pixel-Style Full-Bleed Media Player**: When music is playing in **Material 3** or **Material 3 Glass**, the card transitions to a full-bleed high-resolution album cover with a uniform flat dark scrim, outlined output/source chip, large morphing Play/Pause squircle, single-row squiggly wavy seek bar, and silky borderless 3-line rolling lyrics with critically-damped spring scrolling, continuous bilinear line scaling, and feathered per-word karaoke sweep.
+- **System Media Controls**: Supports Spotify, Chrome, Firefox, VLC, and any player supporting MPRIS (Linux) or SMTC (Windows), including title, artist, album, duration, and live playback timeline synchronization.
+- **13 Synchronized Lyrics Providers**: `Auto` (parallel provider resolution), `Unison` (TTML/LRC), `LRCLIB` (Lyricsfile 1.0 word-sync, duration matching, and automatic Speed Edit retiming for *Slowed / Sped Up / Nightcore* tracks), `Apple Music`, `NetEase` (`cloudsearch/pc` + `v1` multi-release YRC), `YT Music` (InnerTube timed lyrics), `KuGou` (KRC), `YouLy Plus`, `SimpMusic`, `QQMusic`, `Deezer`, `YT Captions`, and `YT Subtitle`, complete with CJK script support (Japanese, Chinese, Korean), 3 lyrics styles, smooth horizontal scroll glide, and millisecond sync *offset* adjustment.
 
 ### 4. Live System Telemetry & Interactive OSD
 - **Material 3 Expressive Telemetry**: Both **Material 3** and **Material 3 Glass** Media tabs include a dedicated bento telemetry card with 270-degree Material 3 arc gauges for live CPU and RAM usage plus an interactive Material 3 thick volume slider with squircle mute toggle.

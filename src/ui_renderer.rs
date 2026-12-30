@@ -3,8 +3,8 @@ use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use tiny_skia::{
-    BlendMode, Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke,
-    Transform,
+    BlendMode, Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path, PathBuilder,
+    Pixmap, PixmapPaint, Stroke, Transform,
 };
 
 use crate::album_art::AlbumArt;
@@ -1087,6 +1087,760 @@ impl FontEngine {
         let by = self.centered_baseline(center_y, size, bold);
         self.draw_text(pixmap, x, by, text, size, bold, rgba, max_w)
     }
+
+    /// Clean Aeri-inspired karaoke word renderer (zero glow, steady baseline — no bouncing):
+    /// - Sub-pixel vertical blending for silky line-roll motion
+    /// - Soft feathered linear-gradient sweep from `dim_rgba` to `lit_rgba`
+    /// - Soft horizontal & vertical edge feathering inside `clip`
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_karaoke_word_aeri(
+        &mut self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        baseline_y: f32,
+        text: &str,
+        word_w: f32,
+        size: f32,
+        bold: bool,
+        dim_rgba: (u8, u8, u8, u8),
+        lit_rgba: (u8, u8, u8, u8),
+        edge_a_px: f32,
+        edge_b_px: f32,
+        clip: HitRect,
+        fade_left_px: f32,
+        fade_right_px: f32,
+        fade_vert_px: f32,
+    ) {
+        if text.is_empty() || (dim_rgba.3 == 0 && lit_rgba.3 == 0) {
+            return;
+        }
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let cx0 = (clip.x.floor() as i32).max(0);
+        let cy0 = (clip.y.floor() as i32).max(0);
+        let cx1 = ((clip.x + clip.w).ceil() as i32).min(pw);
+        let cy1 = ((clip.y + clip.h).ceil() as i32).min(ph);
+        if cx0 >= cx1 || cy0 >= cy1 || x + word_w + 4.0 < cx0 as f32 || x - 4.0 > cx1 as f32 {
+            return;
+        }
+
+        let grad_span = (edge_b_px - edge_a_px).max(1.0);
+        let clip_l = clip.x;
+        let clip_r = clip.x + clip.w;
+        let clip_t = clip.y;
+        let clip_b = clip.y + clip.h;
+        let size_key = (size * 2.0).round() as u16;
+
+        let dr = dim_rgba.0 as f32;
+        let dg = dim_rgba.1 as f32;
+        let db = dim_rgba.2 as f32;
+        let da = dim_rgba.3 as f32 / 255.0;
+        let lr = lit_rgba.0 as f32;
+        let lg = lit_rgba.1 as f32;
+        let lb = lit_rgba.2 as f32;
+        let la = lit_rgba.3 as f32 / 255.0;
+
+        let mut cursor_x = x;
+        let mut prev = None;
+        let mut placements: Vec<(char, i32, u8)> = Vec::with_capacity(text.len().min(32));
+        for ch in text.chars() {
+            cursor_x += self.kern(bold, prev, ch, size);
+            let floor_x = cursor_x.floor();
+            let frac_x = cursor_x - floor_x;
+            let (ix, phase) = if frac_x < 0.25 {
+                (floor_x as i32, 0u8)
+            } else if frac_x < 0.75 {
+                (floor_x as i32, 1u8)
+            } else {
+                (floor_x as i32 + 1, 0u8)
+            };
+            let adv = self.glyph(bold, size, phase, ch).advance_width;
+            placements.push((ch, ix, phase));
+            cursor_x += adv;
+            prev = Some(ch);
+        }
+
+        let data = pixmap.data_mut();
+
+        for &(ch, ix, phase) in &placements {
+            let Some(g) = self.cache.get(&(bold, size_key, phase, ch)) else {
+                continue;
+            };
+            if g.width == 0 || g.height == 0 {
+                continue;
+            }
+            let gx = ix + g.xmin;
+            let gy_f = baseline_y - g.height as f32 - g.ymin as f32;
+            let gy0 = gy_f.floor() as i32;
+            let fy = gy_f - gy0 as f32;
+            let inv_fy = 1.0 - fy;
+
+            if gx >= cx1 || gx + g.width as i32 <= cx0 || gy0 >= cy1 || (gy0 + g.height as i32) < cy0 {
+                continue;
+            }
+
+            for row in 0..=g.height {
+                let dy = gy0 + row as i32;
+                if dy < cy0 || dy >= cy1 {
+                    continue;
+                }
+                let vf = aeri_edge_fade(dy as f32 + 0.5, clip_t, clip_b, fade_vert_px, fade_vert_px);
+                if vf <= 0.002 {
+                    continue;
+                }
+                let has_cur = row < g.height;
+                let has_above = row > 0 && fy > 0.001;
+                let cur_off = if has_cur { row * g.width } else { 0 };
+                let above_off = if has_above { (row - 1) * g.width } else { 0 };
+                for col in 0..g.width {
+                    let dx = gx + col as i32;
+                    if dx < cx0 || dx >= cx1 {
+                        continue;
+                    }
+                    let c_cur = if has_cur {
+                        let v = g.bitmap[cur_off + col];
+                        if v > 0 { self.gamma_lut[v as usize] } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let c_abv = if has_above {
+                        let v = g.bitmap[above_off + col];
+                        if v > 0 { self.gamma_lut[v as usize] } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    let cov = c_cur * inv_fy + c_abv * fy;
+                    if cov <= 0.002 {
+                        continue;
+                    }
+
+                    let dxf = dx as f32 + 0.5;
+                    let lit_raw = ((edge_b_px - dxf) / grad_span).clamp(0.0, 1.0);
+                    let lit_t = lit_raw * lit_raw * (3.0 - 2.0 * lit_raw);
+
+                    let sr = dr + (lr - dr) * lit_t;
+                    let sg = dg + (lg - dg) * lit_t;
+                    let sb = db + (lb - db) * lit_t;
+                    let sa_col = da + (la - da) * lit_t;
+
+                    let hf = aeri_edge_fade(dxf, clip_l, clip_r, fade_left_px, fade_right_px);
+                    let alpha = cov * sa_col * hf * vf;
+                    if alpha <= 0.002 {
+                        continue;
+                    }
+                    let inv = 1.0 - alpha;
+                    let idx = ((dy * pw + dx) * 4) as usize;
+                    data[idx] = (sr * alpha + data[idx] as f32 * inv + 0.5).min(255.0) as u8;
+                    data[idx + 1] = (sg * alpha + data[idx + 1] as f32 * inv + 0.5).min(255.0) as u8;
+                    data[idx + 2] = (sb * alpha + data[idx + 2] as f32 * inv + 0.5).min(255.0) as u8;
+                    data[idx + 3] = (255.0 * alpha + data[idx + 3] as f32 * inv + 0.5).min(255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- Aeri / Better Lyrics Karaoke Animation Curves
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` ported directly from `grapedjuice/aeri` (`karaoke.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AeriBezier(pub f32, pub f32, pub f32, pub f32);
+
+impl AeriBezier {
+    pub(crate) fn at(self, x: f32) -> f32 {
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        let AeriBezier(x1, y1, x2, y2) = self;
+        let curve = |t: f32, a: f32, b: f32| {
+            let u = 1.0 - t;
+            3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+        };
+        let slope = |t: f32, a: f32, b: f32| {
+            let u = 1.0 - t;
+            3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+        };
+        let mut t = x;
+        for _ in 0..8 {
+            let e = curve(t, x1, x2) - x;
+            if e.abs() < 1e-5 {
+                return curve(t, y1, y2);
+            }
+            let d = slope(t, x1, x2);
+            if d.abs() < 1e-5 {
+                break;
+            }
+            t = (t - e / d).clamp(0.0, 1.0);
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..16 {
+            let v = curve(t, x1, x2);
+            if (v - x).abs() < 1e-5 {
+                break;
+            }
+            if v < x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = (lo + hi) * 0.5;
+        }
+        curve(t, y1, y2)
+    }
+}
+
+pub(crate) const AERI_EASE: AeriBezier = AeriBezier(0.25, 0.1, 0.25, 1.0);
+pub(crate) const AERI_EASE_IN_OUT: AeriBezier = AeriBezier(0.42, 0.0, 0.58, 1.0);
+
+const AERI_SWIPE_LEAD: f64 = 0.10;
+const AERI_SWIPE_DURATION: f64 = 1.60;
+const AERI_SWIPE_START: (f32, f32) = (-0.22, 1.32);
+const AERI_SWIPE_END: (f32, f32) = (-0.04, 1.50);
+
+#[inline]
+fn aeri_edge_fade(x: f32, clip_l: f32, clip_r: f32, fade_l: f32, fade_r: f32) -> f32 {
+    let mut f = 1.0f32;
+    if fade_l > 0.5 {
+        let t = ((x - clip_l) / fade_l).clamp(0.0, 1.0);
+        f = f.min(t * t * (3.0 - 2.0 * t));
+    }
+    if fade_r > 0.5 {
+        let t = ((clip_r - x) / fade_r).clamp(0.0, 1.0);
+        f = f.min(t * t * (3.0 - 2.0 * t));
+    }
+    f
+}
+
+/// Smooth steady instrumental dots (`●  ●  ●`) — gentle opacity & size pulse in place (no jumping).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_aeri_intro_dots(
+    pixmap: &mut Pixmap,
+    start_x: f32,
+    center_y: f32,
+    spacing: f32,
+    base_r: f32,
+    ctx: &RuntimeContext,
+    lit_rgb: (u8, u8, u8),
+    dim_rgb: (u8, u8, u8),
+    op: f32,
+) {
+    if op <= 0.01 {
+        return;
+    }
+    let u = if ctx.lyric_words.len() == 3 {
+        let s0 = ctx.lyric_words[0].start_sec;
+        let e2 = ctx.lyric_words[2].end_sec;
+        let span = (e2 - s0).max(0.6);
+        ((ctx.lyric_adj_pos - s0) / span).clamp(0.0, 1.0) as f32
+    } else {
+        ((ctx.active_word_idx as f32 + ctx.word_prog as f32) / 3.0).clamp(0.0, 1.0)
+    };
+
+    for i in 0..3 {
+        let dx = start_x + i as f32 * spacing;
+        let local = ((u * 3.0) - i as f32).clamp(0.0, 1.0);
+        let fill = AERI_EASE_IN_OUT.at(local);
+        let r = base_r * (0.86 + 0.28 * fill);
+
+        let col_rgb = blend_rgb(dim_rgb, lit_rgb, fill);
+        let col_a = ((108.0 + 144.0 * fill) * op).round().min(255.0) as u8;
+        fill_circle(pixmap, dx, center_y, r, (col_rgb.0, col_rgb.1, col_rgb.2, col_a));
+    }
+}
+
+/// Shared smooth karaoke line renderer (zero glow, steady baseline — no word/letter jumping).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_aeri_karaoke_line(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    scroll_cell: &std::cell::Cell<f32>,
+    left_x: f32,
+    avail_w: f32,
+    align_right: bool,
+    baseline_y: f32,
+    font_size: f32,
+    clip: HitRect,
+    dim_rgba: (u8, u8, u8, u8),
+    lit_rgba: (u8, u8, u8, u8),
+    past_cinema_rgba: (u8, u8, u8, u8),
+    fade_vert_px: f32,
+    op: f32,
+) {
+    if op <= 0.01 || ctx.cur_lyric.is_empty() {
+        return;
+    }
+    let style = ctx.app_state.lyric_style.as_str();
+    let safe_avail = avail_w.max(16.0);
+    let dt = ctx.last_frame_dt.clamp(0.001, 0.05);
+
+    if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() {
+        let sp_w = fonts.measure_width(" ", font_size, true).max(3.8);
+        let mut total_w = 0.0f32;
+        let mut word_pos: Vec<(usize, f32, f32)> = Vec::with_capacity(ctx.lyric_words.len());
+
+        for (idx, w_item) in ctx.lyric_words.iter().enumerate() {
+            let ww = fonts.measure_width(&w_item.text, font_size, true);
+            let rel_x = total_w;
+            word_pos.push((idx, ww, rel_x));
+            total_w += ww;
+            if w_item.space_after {
+                total_w += sp_w;
+            }
+        }
+
+        // Smooth continuous lit frontier (never teleports word-by-word!)
+        let adj_pos = ctx.lyric_adj_pos;
+        let mut frontier_x = 0.0f32;
+        for &(idx, ww, rel_x) in &word_pos {
+            let w = &ctx.lyric_words[idx];
+            if adj_pos >= w.end_sec {
+                frontier_x = rel_x + ww;
+            } else if adj_pos >= w.start_sec {
+                let d = (w.end_sec - w.start_sec).max(0.06);
+                let p = ((adj_pos - w.start_sec) / d).clamp(0.0, 1.0) as f32;
+                frontier_x = rel_x + ww * AERI_EASE.at(p);
+                break;
+            } else {
+                break;
+            }
+        }
+
+        let (base_x, fade_l, fade_r) = if total_w > safe_avail {
+            let max_sc = total_w - safe_avail;
+            let target_sc = (frontier_x - safe_avail * 0.42).clamp(0.0, max_sc);
+            let cur_sc = scroll_cell.get().clamp(0.0, max_sc);
+            let smooth_k = 1.0 - (-7.8 * dt).exp();
+            let next_sc = cur_sc + (target_sc - cur_sc) * smooth_k;
+            scroll_cell.set(next_sc);
+            let fl = if next_sc > 2.0 { 14.0 } else { 0.0 };
+            let fr = if max_sc - next_sc > 2.0 { 14.0 } else { 0.0 };
+            (left_x - next_sc, fl, fr)
+        } else {
+            scroll_cell.set(0.0);
+            let bx = if align_right {
+                (left_x + safe_avail - total_w).max(left_x)
+            } else {
+                left_x
+            };
+            (bx, 0.0, 0.0)
+        };
+
+        let dim_scaled = alpha_scale(dim_rgba, op);
+        let lit_scaled = alpha_scale(lit_rgba, op);
+
+        for (idx, ww, rel_x) in word_pos {
+            let w = &ctx.lyric_words[idx];
+            let wx = base_x + rel_x;
+            if wx + ww + 4.0 < clip.x || wx - 4.0 > clip.x + clip.w {
+                continue;
+            }
+
+            let d = (w.end_sec - w.start_sec).max(0.08);
+            let e = adj_pos - w.start_sec;
+            let sd = (d * AERI_SWIPE_DURATION).max(0.14);
+            let lead = d * AERI_SWIPE_LEAD;
+            let p = ((e + lead) / sd).clamp(0.0, 1.0) as f32;
+
+            let edge_a = wx + ww * (AERI_SWIPE_START.0 + (AERI_SWIPE_START.1 - AERI_SWIPE_START.0) * p);
+            let edge_b = wx + ww * (AERI_SWIPE_END.0 + (AERI_SWIPE_END.1 - AERI_SWIPE_END.0) * p);
+
+            let word_lit_rgba = if style == "cinema_glow" {
+                let post_fade = if e > d {
+                    AERI_EASE.at(((e - d) / 0.45).clamp(0.0, 1.0) as f32)
+                } else {
+                    0.0
+                };
+                let blended = (
+                    (lit_rgba.0 as f32 + (past_cinema_rgba.0 as f32 - lit_rgba.0 as f32) * post_fade) as u8,
+                    (lit_rgba.1 as f32 + (past_cinema_rgba.1 as f32 - lit_rgba.1 as f32) * post_fade) as u8,
+                    (lit_rgba.2 as f32 + (past_cinema_rgba.2 as f32 - lit_rgba.2 as f32) * post_fade) as u8,
+                    (lit_rgba.3 as f32 + (past_cinema_rgba.3 as f32 - lit_rgba.3 as f32) * post_fade) as u8,
+                );
+                alpha_scale(blended, op)
+            } else {
+                lit_scaled
+            };
+
+            fonts.draw_karaoke_word_aeri(
+                pixmap,
+                wx,
+                baseline_y,
+                &w.text,
+                ww,
+                font_size,
+                true,
+                dim_scaled,
+                word_lit_rgba,
+                edge_a,
+                edge_b,
+                clip,
+                fade_l,
+                fade_r,
+                fade_vert_px,
+            );
+        }
+    } else {
+        // Line-synced track: clean soft illumination sweep + smooth scroll glide (no glow, no bounce)
+        let mw = fonts.measure_width(&ctx.cur_lyric, font_size, true);
+        let prog = ctx.lyric_line_prog.clamp(0.0, 1.0) as f32;
+        let (base_x, fade_l, fade_r) = if mw > safe_avail {
+            let max_sc = mw - safe_avail;
+            let target_sc = max_sc * AERI_EASE.at(prog);
+            let cur_sc = scroll_cell.get().clamp(0.0, max_sc);
+            let smooth_k = 1.0 - (-7.0 * dt).exp();
+            let next_sc = cur_sc + (target_sc - cur_sc) * smooth_k;
+            scroll_cell.set(next_sc);
+            let fl = if next_sc > 2.0 { 14.0 } else { 0.0 };
+            let fr = if max_sc - next_sc > 2.0 { 14.0 } else { 0.0 };
+            (left_x - next_sc, fl, fr)
+        } else {
+            scroll_cell.set(0.0);
+            let bx = if align_right {
+                (left_x + safe_avail - mw).max(left_x)
+            } else {
+                left_x
+            };
+            (bx, 0.0, 0.0)
+        };
+
+        let sweep_p = (prog * 1.15).clamp(0.0, 1.0);
+        let edge_a = base_x + mw * (-0.18 + 1.38 * sweep_p);
+        let edge_b = base_x + mw * (0.04 + 1.56 * sweep_p);
+        let dim_line = alpha_scale(dim_rgba, op);
+        let lit_line = alpha_scale(lit_rgba, op);
+        fonts.draw_karaoke_word_aeri(
+            pixmap,
+            base_x,
+            baseline_y,
+            &ctx.cur_lyric,
+            mw,
+            font_size,
+            true,
+            dim_line,
+            lit_line,
+            edge_a,
+            edge_b,
+            clip,
+            fade_l,
+            fade_r,
+            fade_vert_px,
+        );
+    }
+}
+
+/// Smooth 3-line rolling Media Tab lyrics with **true continuous bilinear scale** (`0.80× ↔ 1.00×`)
+/// driven by the critically-damped spring roll.
+/// Renders each line at its native full `active_sz` onto a tiny reusable scratch pixmap and scales
+/// it continuously with `FilterQuality::Bilinear` (like a GPU transform), eliminating all 0.5px
+/// font-size quantization jitter while smoothly growing the incoming line and shrinking the outgoing line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_media_rolling_lyrics_aeri(
+    pixmap: &mut Pixmap,
+    fonts: &mut FontEngine,
+    ctx: &RuntimeContext,
+    lyr_px: f32,
+    lyr_box_y: f32,
+    lyr_pw: f32,
+    lyr_box_h: f32,
+    y_prev_rel: f32,
+    row_step: f32,
+    lyr_main_rgb: (u8, u8, u8),
+    lyr_sub_rgb: (u8, u8, u8),
+    active_hi_rgb: (u8, u8, u8),
+    past_cinema_rgb: (u8, u8, u8),
+    dot_lit_rgb: (u8, u8, u8),
+    op: f32,
+) {
+    if op <= 0.01 || lyr_pw < 20.0 || lyr_box_h < 32.0 {
+        return;
+    }
+
+    thread_local! {
+        static LYRIC_SCRATCH: std::cell::RefCell<(Option<Pixmap>, Option<Pixmap>)> =
+            const { std::cell::RefCell::new((None, None)) };
+    }
+
+    let vp_w = (lyr_pw.ceil() as u32).max(16);
+    let vp_h = (lyr_box_h.ceil() as u32).max(16);
+    let sub_scale = 0.78f32;
+    let line_w = ((lyr_pw / sub_scale).ceil() as u32 + 12).max(vp_w + 8);
+    const LINE_H: u32 = 34;
+    const LINE_BASE_Y: f32 = 22.0;
+
+    let ease = ctx.media_lyric_anim_prog.clamp(0.0, 1.0) as f32;
+    let roll = 1.0 - ease;
+
+    let prev_txt = ctx.prev_lyric.as_str();
+    let main_txt = ctx.cur_lyric.as_str();
+    let next_txt = ctx.next_lyric.as_str();
+
+    // Snap row baselines to exact integers so `scale == 1.0` lands on an exact integer pixel
+    // with FilterQuality::Bilinear (razor sharp, zero Nearest/Bilinear mode-switch snap!)
+    let y_prev = y_prev_rel.round();
+    let step = row_step.round();
+    let y_main = y_prev + step;
+    let y_next = y_main + step;
+
+    // Constant base font size across all lines (never jumps between 14.0 and 15.2 on 34-char boundary!)
+    const ACTIVE_SZ: f32 = 14.8;
+    const SUB_ALPHA: f32 = 134.0;
+    let prev_scale = 1.0 + (sub_scale - 1.0) * ease; // 1.00 -> 0.78 smooth bilinear shrink
+    let main_scale = sub_scale + (1.0 - sub_scale) * ease; // 0.78 -> 1.00 smooth bilinear grow
+    let cap_center_off = (ACTIVE_SZ * 0.36).round();
+    let local_cy = LINE_BASE_Y - cap_center_off;
+
+    let full_line_clip = HitRect::new(0.0, 0.0, line_w as f32, LINE_H as f32);
+
+    LYRIC_SCRATCH.with(|cell| {
+        let mut pair = cell.borrow_mut();
+        let ensure_pixmap = |slot: &mut Option<Pixmap>, w: u32, h: u32| -> bool {
+            let need = slot
+                .as_ref()
+                .is_none_or(|p| p.width() != w || p.height() != h);
+            if need {
+                *slot = Pixmap::new(w, h);
+            }
+            if let Some(p) = slot.as_mut() {
+                p.data_mut().fill(0);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !ensure_pixmap(&mut pair.0, vp_w, vp_h) || !ensure_pixmap(&mut pair.1, line_w, LINE_H) {
+            return;
+        }
+        let (vp_opt, line_opt) = &mut *pair;
+        let vp_pix = vp_opt.as_mut().unwrap();
+        let line_pix = line_opt.as_mut().unwrap();
+
+        let blit_scaled_line =
+            |vp: &mut Pixmap, lp: &Pixmap, target_baseline: f32, scale: f32, alpha: f32| {
+                if alpha <= 0.005 {
+                    return;
+                }
+                let target_cy = target_baseline - cap_center_off;
+                let tx = Transform::from_scale(scale, scale)
+                    .post_translate(0.0, target_cy - local_cy * scale);
+                let paint = PixmapPaint {
+                    opacity: alpha.clamp(0.0, 1.0),
+                    blend_mode: BlendMode::SourceOver,
+                    quality: FilterQuality::Bilinear,
+                };
+                vp.draw_pixmap(0, 0, lp.as_ref(), &paint, tx, None);
+            };
+
+        // Helper: soft right-edge fade on a line pixmap when it exceeds `max_vis_w`,
+        // avoiding jarring "..." ellipsis popping in/out when a line transitions between next -> cur -> prev.
+        let feather_right_if_overflow = |lp: &mut Pixmap, text_w: f32, scale: f32| {
+            let vis_w_unscaled = lyr_pw / scale.max(0.5);
+            if text_w <= vis_w_unscaled {
+                return;
+            }
+            let edge_x = (vis_w_unscaled.ceil() as u32).min(lp.width());
+            let fade_w = (18.0 / scale.max(0.5)).round() as u32;
+            let start_x = edge_x.saturating_sub(fade_w);
+            let w = lp.width() as usize;
+            let h = lp.height() as usize;
+            let data = lp.data_mut();
+            for row in 0..h {
+                let ro = row * w;
+                for x in start_x as usize..edge_x as usize {
+                    let t = ((edge_x as f32 - x as f32) / fade_w.max(1) as f32).clamp(0.0, 1.0);
+                    let f = t * t * (3.0 - 2.0 * t);
+                    let idx = (ro + x) * 4;
+                    if data[idx + 3] > 0 {
+                        data[idx] = (data[idx] as f32 * f + 0.5) as u8;
+                        data[idx + 1] = (data[idx + 1] as f32 * f + 0.5) as u8;
+                        data[idx + 2] = (data[idx + 2] as f32 * f + 0.5) as u8;
+                        data[idx + 3] = (data[idx + 3] as f32 * f + 0.5) as u8;
+                    }
+                }
+                for x in edge_x as usize..w {
+                    let idx = (ro + x) * 4;
+                    data[idx] = 0;
+                    data[idx + 1] = 0;
+                    data[idx + 2] = 0;
+                    data[idx + 3] = 0;
+                }
+            }
+        };
+
+        // 1. Exiting prev_prev line (gliding out the top at sub_scale)
+        if roll > 0.005
+            && !ctx.prev_prev_lyric.is_empty()
+            && ctx.prev_prev_lyric != "●  ●  ●"
+            && !ctx.cur_lyric.is_empty()
+        {
+            line_pix.data_mut().fill(0);
+            let tw = fonts.draw_text_clipped(
+                line_pix,
+                0.0,
+                LINE_BASE_Y,
+                &ctx.prev_prev_lyric,
+                ACTIVE_SZ,
+                true,
+                rgba_u8(lyr_sub_rgb, SUB_ALPHA as u8),
+                Some(full_line_clip),
+            );
+            feather_right_if_overflow(line_pix, tw, sub_scale);
+            blit_scaled_line(vp_pix, line_pix, y_prev - step * ease, sub_scale, roll);
+        }
+
+        // 2. Previous line (gliding up from y_main -> y_prev & smoothly shrinking 1.00× -> 0.78×)
+        // Starts pixel-identical to resting `cur` (active_hi_rgb @ 255) at ease == 0.0 -> zero pop!
+        if !prev_txt.is_empty() && prev_txt != "●  ●  ●" {
+            line_pix.data_mut().fill(0);
+            let start_rgb = blend_rgb(lyr_main_rgb, active_hi_rgb, 0.5);
+            let c = blend_rgb(start_rgb, lyr_sub_rgb, ease);
+            let a = (255.0 + (SUB_ALPHA - 255.0) * ease) as u8;
+            let sc = if !ctx.cur_lyric.is_empty() {
+                prev_scale
+            } else {
+                sub_scale
+            };
+            let tw = fonts.draw_text_clipped(
+                line_pix,
+                0.0,
+                LINE_BASE_Y,
+                prev_txt,
+                ACTIVE_SZ,
+                true,
+                rgba_u8(c, a),
+                Some(full_line_clip),
+            );
+            feather_right_if_overflow(line_pix, tw, sc);
+            let yp = if !ctx.cur_lyric.is_empty() {
+                y_prev + step * roll
+            } else {
+                y_prev
+            };
+            blit_scaled_line(vp_pix, line_pix, yp, sc, 1.0);
+        }
+
+        // 3. Active line (gliding up from y_next -> y_main & smoothly growing 0.78× -> 1.00×)
+        // Starts pixel-identical to resting `next` (lyr_sub_rgb @ SUB_ALPHA) at ease == 0.0 -> zero pop!
+        let ym = if !ctx.cur_lyric.is_empty() {
+            y_main + step * roll
+        } else {
+            y_main
+        };
+        if main_txt == "●  ●  ●" {
+            render_aeri_intro_dots(
+                vp_pix,
+                8.0,
+                ym - 5.0,
+                16.0,
+                3.5 * main_scale,
+                ctx,
+                dot_lit_rgb,
+                lyr_sub_rgb,
+                1.0,
+            );
+        } else {
+            line_pix.data_mut().fill(0);
+            let sc = if !ctx.cur_lyric.is_empty() {
+                main_scale
+            } else {
+                1.0
+            };
+            // Match unscaled viewport width (`lyr_pw / sc`) so long lines fill 100% of the card
+            // smoothly from frame 0 (`0.78×`) through `1.00×` without clipping at 78% width!
+            let dyn_avail_w = (lyr_pw / sc.max(0.5)).min(line_w as f32);
+            let dyn_clip = HitRect::new(0.0, 0.0, dyn_avail_w, LINE_H as f32);
+            let hi_fg = blend_rgb(lyr_sub_rgb, active_hi_rgb, ease);
+            let hi_a = (SUB_ALPHA + (255.0 - SUB_ALPHA) * ease) as u8;
+            let dim_target = if ctx.app_state.lyric_style == "cinema_glow" {
+                118.0
+            } else {
+                168.0
+            };
+            let dim_a = (SUB_ALPHA + (dim_target - SUB_ALPHA) * ease) as u8;
+            render_aeri_karaoke_line(
+                line_pix,
+                fonts,
+                ctx,
+                &ctx.media_lyric_scroll_x,
+                0.0,
+                dyn_avail_w,
+                false,
+                LINE_BASE_Y,
+                ACTIVE_SZ,
+                dyn_clip,
+                rgba_u8(lyr_sub_rgb, dim_a),
+                rgba_u8(hi_fg, hi_a),
+                rgba_u8(past_cinema_rgb, 178),
+                0.0,
+                1.0,
+            );
+            blit_scaled_line(vp_pix, line_pix, ym, sc, 1.0);
+        }
+
+        // 4. Incoming next line (gliding up from y_next + step -> y_next at sub_scale)
+        if !next_txt.is_empty() {
+            line_pix.data_mut().fill(0);
+            let tw = fonts.draw_text_clipped(
+                line_pix,
+                0.0,
+                LINE_BASE_Y,
+                next_txt,
+                ACTIVE_SZ,
+                true,
+                rgba_u8(lyr_sub_rgb, SUB_ALPHA as u8),
+                Some(full_line_clip),
+            );
+            feather_right_if_overflow(line_pix, tw, sub_scale);
+            let yn = if !ctx.cur_lyric.is_empty() {
+                y_next + step * roll
+            } else {
+                y_next
+            };
+            blit_scaled_line(vp_pix, line_pix, yn, sub_scale, ease);
+        }
+
+        // Soft top & bottom vertical edge feathering (12px) on premultiplied viewport pixels
+        let fade_rows = 12u32.min(vp_h / 3);
+        if fade_rows > 0 {
+            let vdata = vp_pix.data_mut();
+            let stride = (vp_w * 4) as usize;
+            for r in 0..fade_rows {
+                let t = (r as f32 + 0.5) / fade_rows as f32;
+                let f = t * t * (3.0 - 2.0 * t);
+                let top_off = r as usize * stride;
+                let bot_off = (vp_h - 1 - r) as usize * stride;
+                for off in [top_off, bot_off] {
+                    for px in vdata[off..off + stride].chunks_exact_mut(4) {
+                        if px[3] > 0 {
+                            px[0] = (px[0] as f32 * f + 0.5) as u8;
+                            px[1] = (px[1] as f32 * f + 0.5) as u8;
+                            px[2] = (px[2] as f32 * f + 0.5) as u8;
+                            px[3] = (px[3] as f32 * f + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Composite the finished lyrics viewport cleanly onto the main pixmap
+        let vp_paint = PixmapPaint {
+            opacity: op.clamp(0.0, 1.0),
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+        pixmap.draw_pixmap(
+            lyr_px.round() as i32,
+            lyr_box_y.round() as i32,
+            vp_pix.as_ref(),
+            &vp_paint,
+            Transform::identity(),
+            None,
+        );
+    });
 }
 
 /// Silky cubic ease-in-out (0..=1 -> 0..=1) with gentle acceleration and deceleration.
@@ -2688,139 +3442,38 @@ fn draw_compact_top_bar(
 
         if ctx.cur_lyric == "●  ●  ●" {
             let dots_w = 34.0;
-            let dx0 = (inner_right - dots_w).max(left_cursor);
-            for i in 0..3 {
-                let dx = dx0 + i as f32 * 13.0 + 4.0;
-                let active = i <= ctx.active_word_idx;
-                let r = if active { 3.5 } else { 2.8 };
-                let col = if active {
-                    rgba_u8(m3.primary, (248.0 * vis) as u8)
-                } else {
-                    rgba_u8(m3.on_surface_variant, (115.0 * vis) as u8)
-                };
-                fill_circle(pixmap, dx, center_y + slide_in_y, r, col);
-            }
-        } else if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() {
-            let sp_w = fonts.measure_width(" ", lyr_size, true).max(3.8);
-            let mut total_w = 0.0f32;
-            let mut active_center = 0.0f32;
-            let mut word_pos: Vec<(usize, f32, f32)> = Vec::with_capacity(ctx.lyric_words.len());
-
-            for (idx, w_item) in ctx.lyric_words.iter().enumerate() {
-                let ww = fonts.measure_width(&w_item.text, lyr_size, true);
-                let rel_x = total_w;
-                if idx == ctx.active_word_idx {
-                    active_center = rel_x + ww * 0.5;
-                }
-                word_pos.push((idx, ww, rel_x));
-                total_w += ww;
-                if w_item.space_after {
-                    total_w += sp_w;
-                }
-            }
-
-            let safe_avail = (lyric_avail_w - 4.0).max(10.0);
-            let base_x = if total_w > safe_avail {
-                let max_sc = total_w - safe_avail;
-                let sc = (active_center - safe_avail * 0.45).clamp(0.0, max_sc);
-                left_cursor - sc
-            } else {
-                (inner_right - 3.0 - total_w).max(left_cursor)
-            };
-
-            let hi_col = rgba_u8(blend_rgb(m3.primary, m3.on_surface, 0.30), (255.0 * vis) as u8);
-
-            for (idx, ww, rel_x) in word_pos {
-                let text = &ctx.lyric_words[idx].text;
-                let wx = base_x + rel_x;
-                if idx < ctx.active_word_idx {
-                    let col = if lyric_style == "cinema_glow" {
-                        rgba_u8(m3.on_surface_variant, (155.0 * vis) as u8)
-                    } else {
-                        rgba_u8(m3.on_surface, (245.0 * vis) as u8)
-                    };
-                    fonts.draw_text_clipped(pixmap, wx, baseline, text, lyr_size, true, col, Some(lyric_clip));
-                } else if idx == ctx.active_word_idx {
-                    let bounce = if lyric_style == "word_bounce" {
-                        -2.4 * ((ctx.word_prog as f32) * PI).sin()
-                    } else {
-                        0.0
-                    };
-                    let wy = baseline + bounce;
-                    if lyric_style == "cinema_glow" {
-                        let gx0 = (wx - 5.0).max(lyric_clip.x);
-                        let gx1 = (wx + ww + 5.0).min(lyric_clip.x + lyric_clip.w);
-                        if gx1 > gx0 {
-                            fill_round_rect(
-                                pixmap,
-                                gx0,
-                                center_y - 9.0 + slide_in_y,
-                                gx1 - gx0,
-                                18.0,
-                                9.0,
-                                rgba_u8(m3.primary_container, (215.0 * vis) as u8),
-                            );
-                        }
-                    }
-                    fonts.draw_text_clipped(
-                        pixmap,
-                        wx,
-                        wy,
-                        text,
-                        lyr_size,
-                        true,
-                        rgba_u8(m3.on_surface_variant, (140.0 * vis) as u8),
-                        Some(lyric_clip),
-                    );
-                    let fill_w = if lyric_style == "cinema_glow" {
-                        ww + 1.5
-                    } else {
-                        (ww * (ctx.word_prog as f32).clamp(0.0, 1.0)) + 1.0
-                    };
-                    let word_clip = HitRect::new(
-                        wx.max(lyric_clip.x),
-                        lyric_clip.y,
-                        (wx + fill_w).min(lyric_clip.x + lyric_clip.w) - wx.max(lyric_clip.x),
-                        lyric_clip.h,
-                    );
-                    let fg_hi = if lyric_style == "cinema_glow" {
-                        rgba_u8(m3.on_primary_container, (255.0 * vis) as u8)
-                    } else {
-                        hi_col
-                    };
-                    fonts.draw_text_clipped(pixmap, wx, wy, text, lyr_size, true, fg_hi, Some(word_clip));
-                } else {
-                    let dim_a = if lyric_style == "cinema_glow" { 90.0 } else { 128.0 };
-                    fonts.draw_text_clipped(
-                        pixmap,
-                        wx,
-                        baseline,
-                        text,
-                        lyr_size,
-                        true,
-                        rgba_u8(m3.on_surface_variant, (dim_a * vis) as u8),
-                        Some(lyric_clip),
-                    );
-                }
-            }
-        } else {
-            let cw_f = fonts.measure_width(&ctx.cur_lyric, lyr_size, true);
-            let safe_avail = (lyric_avail_w - 4.0).max(10.0);
-            let base_x = if cw_f > safe_avail {
-                let overflow = cw_f - safe_avail;
-                left_cursor - overflow * ctx.lyric_line_prog.clamp(0.0, 1.0) as f32
-            } else {
-                (inner_right - 3.0 - cw_f).max(left_cursor)
-            };
-            fonts.draw_text_clipped(
+            let dx0 = (inner_right - dots_w).max(left_cursor) + 4.0;
+            render_aeri_intro_dots(
                 pixmap,
-                base_x,
-                baseline,
-                &ctx.cur_lyric,
-                lyr_size,
+                dx0,
+                center_y + slide_in_y,
+                13.0,
+                3.2,
+                ctx,
+                m3.primary,
+                m3.on_surface_variant,
+                vis,
+            );
+        } else {
+            let safe_avail = (lyric_avail_w - 4.0).max(10.0);
+            let lit_rgb = blend_rgb(m3.primary, m3.on_surface, 0.35);
+            let dim_a = if lyric_style == "cinema_glow" { 102 } else { 132 };
+            render_aeri_karaoke_line(
+                pixmap,
+                fonts,
+                ctx,
+                &ctx.lyric_scroll_x,
+                left_cursor,
+                safe_avail,
                 true,
-                rgba_u8(m3.on_surface, (250.0 * vis) as u8),
-                Some(lyric_clip),
+                baseline,
+                lyr_size,
+                lyric_clip,
+                rgba_u8(m3.on_surface_variant, dim_a),
+                rgba_u8(lit_rgb, 255),
+                rgba_u8(m3.on_surface_variant, 168),
+                0.0,
+                vis,
             );
         }
     } else {
@@ -5424,220 +6077,30 @@ fn draw_page_media(
     let lyr_box_h = lyr_band_h - 8.0;
     let lyr_px = px;
     let lyr_pw = pw;
-    let lyr_clip = HitRect::new(lyr_px, lyr_box_y, lyr_pw, lyr_box_h);
 
-    let t = ctx.media_lyric_anim_prog.clamp(0.0, 1.0) as f32;
-    let ease = 1.0 - (1.0 - t).powi(4);
-
-    let prev_txt = ctx.prev_lyric.as_str();
-    let main_txt = ctx.cur_lyric.as_str();
-    let next_txt = ctx.next_lyric.as_str();
-
-    let y_prev = lyr_box_y + 15.0;
-    let y_main = lyr_box_y + 40.5;
-    let y_next = lyr_box_y + 64.5;
-    let sub_sz = 11.4f32;
-    let active_max_sz = if main_txt.chars().count() > 34 { 13.8 } else { 15.6 };
-
-    let lyr_main_rgb = fg_primary;
-    let lyr_sub_rgb = fg_secondary;
-
-    if t < 0.99 && !ctx.prev_prev_lyric.is_empty() && !ctx.cur_lyric.is_empty() {
-        let y_out = y_prev - 18.0 * ease;
-        let a = (118.0 * (1.0 - ease).powi(2) * op) as u8;
-        let tr = fonts.truncate_to_width(&ctx.prev_prev_lyric, sub_sz, true, lyr_pw);
-        fonts.draw_text_clipped(
-            pixmap,
-            lyr_px,
-            y_out,
-            &tr,
-            sub_sz,
-            true,
-            rgba_u8(lyr_sub_rgb, a),
-            Some(lyr_clip),
-        );
-    }
-
-    if !prev_txt.is_empty() {
-        let (yp, prev_sz, prev_col) = if !ctx.cur_lyric.is_empty() {
-            let from_sz = if prev_txt.chars().count() > 34 { 13.8 } else { 15.6 };
-            let sz = from_sz + (sub_sz - from_sz) * ease;
-            let c = blend_rgb(lyr_main_rgb, lyr_sub_rgb, ease);
-            let a = (242.0 + (135.0 - 242.0) * ease) as u8;
-            (y_main + (y_prev - y_main) * ease, sz, rgba_u8(c, a))
-        } else {
-            (y_prev, sub_sz, rgba_u8(lyr_sub_rgb, 135))
-        };
-        let tr = fonts.truncate_to_width(prev_txt, prev_sz, true, lyr_pw);
-        fonts.draw_text_clipped(pixmap, lyr_px, yp, &tr, prev_sz, true, alpha_scale(prev_col, op), Some(lyr_clip));
-    }
-
-    let (ym, main_sz) = if !ctx.cur_lyric.is_empty() {
-        let sz = sub_sz + (active_max_sz - sub_sz) * ease;
-        (y_next + (y_main - y_next) * ease, sz)
+    let active_hi = if has_art {
+        (255, 255, 255)
     } else {
-        (y_main, active_max_sz)
+        blend_rgb(m3.primary, m3.on_surface, 0.40)
     };
-
-    if main_txt == "●  ●  ●" {
-        for i in 0..3 {
-            let dx = lyr_px + 8.0 + i as f32 * 16.0;
-            let active = i <= ctx.active_word_idx;
-            fill_circle(
-                pixmap,
-                dx,
-                ym - 5.0,
-                if active { 4.2 } else { 3.3 },
-                alpha_scale(
-                    if active {
-                        rgba_u8(if has_art { (255, 255, 255) } else { m3.primary }, 248)
-                    } else {
-                        rgba_u8(lyr_sub_rgb, 120)
-                    },
-                    op,
-                ),
-            );
-        }
-    } else if ctx.lyric_is_word_synced && !ctx.lyric_words.is_empty() && !ctx.cur_lyric.is_empty() {
-        let sp_w = fonts.measure_width(" ", main_sz, true).max(4.5);
-        let mut total_w = 0.0f32;
-        let mut active_center = 0.0f32;
-        let mut wpos = Vec::with_capacity(ctx.lyric_words.len());
-        for (idx, item) in ctx.lyric_words.iter().enumerate() {
-            let ww = fonts.measure_width(&item.text, main_sz, true);
-            if idx == ctx.active_word_idx {
-                active_center = total_w + ww * 0.5;
-            }
-            wpos.push((idx, ww, total_w));
-            total_w += ww + if item.space_after { sp_w } else { 0.0 };
-        }
-        let base_x = if total_w > lyr_pw {
-            lyr_px - (active_center - lyr_pw * 0.4).clamp(0.0, total_w - lyr_pw)
-        } else {
-            lyr_px
-        };
-        let lyric_style = ctx.app_state.lyric_style.as_str();
-        for (idx, ww, rx) in wpos {
-            let wx = base_x + rx;
-            let txt = &ctx.lyric_words[idx].text;
-            if idx < ctx.active_word_idx {
-                let col = if lyric_style == "cinema_glow" {
-                    rgba_u8(lyr_sub_rgb, 175)
-                } else {
-                    rgba_u8(lyr_main_rgb, 250)
-                };
-                fonts.draw_text_clipped(pixmap, wx, ym, txt, main_sz, true, alpha_scale(col, op), Some(lyr_clip));
-            } else if idx == ctx.active_word_idx {
-                let bounce = if lyric_style == "word_bounce" {
-                    -2.4 * ((ctx.word_prog as f32) * PI).sin()
-                } else {
-                    0.0
-                };
-                let wy = ym + bounce;
-                if lyric_style == "cinema_glow" {
-                    let gx0 = (wx - 5.0).max(lyr_clip.x);
-                    let gx1 = (wx + ww + 5.0).min(lyr_clip.x + lyr_clip.w);
-                    if gx1 > gx0 {
-                        fill_round_rect(
-                            pixmap,
-                            gx0,
-                            wy - 15.0,
-                            gx1 - gx0,
-                            21.0,
-                            10.5,
-                            alpha_scale(rgba_u8(m3.primary_container, 220), op),
-                        );
-                    }
-                }
-                fonts.draw_text_clipped(
-                    pixmap,
-                    wx,
-                    wy,
-                    txt,
-                    main_sz,
-                    true,
-                    alpha_scale(rgba_u8(lyr_sub_rgb, 170), op),
-                    Some(lyr_clip),
-                );
-                let fw = if lyric_style == "cinema_glow" {
-                    ww + 1.5
-                } else {
-                    (ww * (ctx.word_prog as f32).clamp(0.0, 1.0)) + 1.0
-                };
-                let wclip = HitRect::new(
-                    wx.max(lyr_clip.x),
-                    lyr_clip.y,
-                    (wx + fw).min(lyr_clip.x + lyr_clip.w) - wx.max(lyr_clip.x),
-                    lyr_clip.h,
-                );
-                let hi_fg = if has_art {
-                    (255, 255, 255)
-                } else if lyric_style == "cinema_glow" {
-                    m3.on_primary_container
-                } else {
-                    blend_rgb(m3.primary, m3.on_surface, 0.45)
-                };
-                fonts.draw_text_clipped(
-                    pixmap,
-                    wx,
-                    wy,
-                    txt,
-                    main_sz,
-                    true,
-                    alpha_scale(rgba_u8(hi_fg, 255), op),
-                    Some(wclip),
-                );
-            } else {
-                let dim_a = if lyric_style == "cinema_glow" { 115 } else { 178 };
-                fonts.draw_text_clipped(
-                    pixmap,
-                    wx,
-                    ym,
-                    txt,
-                    main_sz,
-                    true,
-                    alpha_scale(rgba_u8(lyr_sub_rgb, dim_a), op),
-                    Some(lyr_clip),
-                );
-            }
-        }
-    } else {
-        let mw = fonts.measure_width(main_txt, main_sz, true);
-        let base_x = if mw > lyr_pw && !ctx.cur_lyric.is_empty() {
-            lyr_px - (mw - lyr_pw) * ctx.lyric_line_prog.clamp(0.0, 1.0) as f32
-        } else {
-            lyr_px
-        };
-        fonts.draw_text_clipped(
-            pixmap,
-            base_x,
-            ym,
-            main_txt,
-            main_sz,
-            true,
-            alpha_scale(rgba_u8(lyr_main_rgb, 255), op),
-            Some(lyr_clip),
-        );
-    }
-
-    if !next_txt.is_empty() {
-        let yn = if !ctx.cur_lyric.is_empty() {
-            (y_next + 22.0) + (y_next - (y_next + 22.0)) * ease
-        } else {
-            y_next
-        };
-        let tr = fonts.truncate_to_width(next_txt, sub_sz, true, lyr_pw);
-        fonts.draw_text_clipped(
-            pixmap,
-            lyr_px,
-            yn,
-            &tr,
-            sub_sz,
-            true,
-            alpha_scale(rgba_u8(lyr_sub_rgb, (128.0 * ease) as u8), op),
-            Some(lyr_clip),
-        );
-    }
+    let dot_lit = if has_art { (255, 255, 255) } else { m3.primary };
+    render_media_rolling_lyrics_aeri(
+        pixmap,
+        fonts,
+        ctx,
+        lyr_px,
+        lyr_box_y,
+        lyr_pw,
+        lyr_box_h,
+        16.0,
+        24.5,
+        fg_primary,
+        fg_secondary,
+        active_hi,
+        fg_secondary,
+        dot_lit,
+        op,
+    );
 }
 
 // =============================================================================
@@ -6645,7 +7108,7 @@ fn draw_page_settings(
         alpha_scale(rgba_u8(m3.primary, 255), op),
         None,
     );
-    let ver_txt = concat!("v", env!("CARGO_PKG_VERSION"));
+    let ver_txt = "v0.0.6.2";
     fonts.draw_text_centered_y(
         pixmap,
         px + title_w + 8.0,
@@ -7652,5 +8115,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn aeri_karaoke_styles_wave_glow_and_intro_dots_render_cleanly() {
+        let mut fonts = FontEngine::load().expect("FontEngine should load");
+        let mut pixmap = Pixmap::new(CANVAS_WIDTH as u32, CANVAS_HEIGHT as u32).unwrap();
+        let mut hitmap = UiHitMap::default();
+        let mut ctx = make_ctx(UiTheme::Material3);
+        ctx.cached_media.has_player = true;
+        ctx.cached_media.playing = true;
+        ctx.cached_media.title = "Blinding Lights".into();
+        ctx.cached_media.artist = "The Weeknd".into();
+        ctx.cached_media.length_secs = 200;
+        ctx.prev_prev_lyric = "I've been on my own for long enough".into();
+        ctx.prev_lyric = "I been tryna call".into();
+        ctx.cur_lyric = "Maybe you can show me how to love".into();
+        ctx.next_lyric = "Maybe I'm going through withdrawals".into();
+        ctx.lyric_is_word_synced = true;
+        ctx.lyric_words = vec![
+            crate::lyrics::LyricWord { text: "Maybe".into(), start_sec: 10.0, end_sec: 10.5, space_after: true },
+            crate::lyrics::LyricWord { text: "you".into(), start_sec: 10.5, end_sec: 10.9, space_after: true },
+            crate::lyrics::LyricWord { text: "can".into(), start_sec: 10.9, end_sec: 11.3, space_after: true },
+            crate::lyrics::LyricWord { text: "show".into(), start_sec: 11.3, end_sec: 12.6, space_after: true },
+            crate::lyrics::LyricWord { text: "me".into(), start_sec: 12.6, end_sec: 13.0, space_after: true },
+            crate::lyrics::LyricWord { text: "how".into(), start_sec: 13.0, end_sec: 13.4, space_after: true },
+            crate::lyrics::LyricWord { text: "to".into(), start_sec: 13.4, end_sec: 13.7, space_after: true },
+            crate::lyrics::LyricWord { text: "love".into(), start_sec: 13.7, end_sec: 14.5, space_after: false },
+        ];
+        ctx.lyric_adj_pos = 11.65;
+        ctx.active_word_idx = 3;
+        ctx.word_prog = 0.27;
+        ctx.lyric_anim_prog = 0.55;
+        ctx.media_lyric_anim_prog = 0.55;
+
+        // Verify Bezier ease curve math
+        assert!((AERI_EASE.at(0.0) - 0.0).abs() < 1e-4);
+        assert!((AERI_EASE.at(1.0) - 1.0).abs() < 1e-4);
+        assert!((AERI_EASE_IN_OUT.at(0.5) - 0.5).abs() < 0.02);
+
+        for theme in ["material3", "material3_glass", "classic"] {
+            ctx.app_state.ui_theme = theme.into();
+            for style in ["word_bounce", "sweep", "cinema_glow"] {
+                ctx.app_state.lyric_style = style.into();
+                // Compact bar render
+                ctx.expanded = false;
+                ctx.cur_w = 560.0;
+                ctx.cur_h = COMPACT_H;
+                render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+
+                // Expanded Media / Lyrics render
+                ctx.expanded = true;
+                ctx.active_tab = ActiveTab::Media;
+                ctx.media_sub_tab = 1;
+                ctx.media_sub_pos = 1.0;
+                ctx.cur_w = 720.0;
+                ctx.cur_h = ctx.compute_tab_expanded_h();
+                render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
+            }
+        }
+
+        // Verify breathing instrumental dots
+        ctx.cur_lyric = "●  ●  ●".into();
+        ctx.lyric_words = vec![
+            crate::lyrics::LyricWord { text: "●".into(), start_sec: 0.0, end_sec: 2.0, space_after: true },
+            crate::lyrics::LyricWord { text: "●".into(), start_sec: 2.0, end_sec: 4.0, space_after: true },
+            crate::lyrics::LyricWord { text: "●".into(), start_sec: 4.0, end_sec: 6.0, space_after: false },
+        ];
+        ctx.lyric_adj_pos = 2.8;
+        ctx.expanded = false;
+        render_island(&mut pixmap, &mut fonts, &ctx, &mut hitmap);
     }
 }

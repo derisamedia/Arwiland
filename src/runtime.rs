@@ -1,4 +1,5 @@
 use chrono::Local;
+use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -217,8 +218,14 @@ pub struct RuntimeContext {
     pub active_word_idx: usize,
     pub last_word_idx: usize,
     pub word_prog: f64,
+    pub lyric_adj_pos: f64,
+    pub lyric_scroll_x: Cell<f32>,
+    pub media_lyric_scroll_x: Cell<f32>,
+    pub last_frame_dt: f32,
     pub lyric_anim_prog: f64,
     pub media_lyric_anim_prog: f64,
+    pub media_lyric_roll: f64,
+    pub media_lyric_roll_vel: f64,
     pub lyric_line_prog: f64,
     pub lyric_provider_badge: String,
     pub lyric_accent_rgb: (f64, f64, f64),
@@ -368,8 +375,14 @@ impl RuntimeContext {
             active_word_idx: 0,
             last_word_idx: 0,
             word_prog: 0.0,
+            lyric_adj_pos: 0.0,
+            lyric_scroll_x: Cell::new(0.0),
+            media_lyric_scroll_x: Cell::new(0.0),
+            last_frame_dt: 1.0 / 60.0,
             lyric_anim_prog: 1.0,
             media_lyric_anim_prog: 1.0,
+            media_lyric_roll: 0.0,
+            media_lyric_roll_vel: 0.0,
             lyric_line_prog: 0.0,
             lyric_provider_badge: "AUTO".to_string(),
             lyric_accent_rgb: accent,

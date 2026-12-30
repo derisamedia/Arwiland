@@ -1147,6 +1147,13 @@ fn main() {
                                         ctx.lyric_words.clear();
                                         ctx.active_word_idx = 0;
                                         ctx.last_word_idx = 0;
+                                        ctx.lyric_adj_pos = 0.0;
+                                        ctx.lyric_scroll_x.set(0.0);
+                                        ctx.media_lyric_scroll_x.set(0.0);
+                                        ctx.lyric_anim_prog = 1.0;
+                                        ctx.media_lyric_anim_prog = 1.0;
+                                        ctx.media_lyric_roll = 0.0;
+                                        ctx.media_lyric_roll_vel = 0.0;
                                         ctx.app_state.save();
                                     }
                                     UiAction::SettingSelectAccent(idx) => {
@@ -1735,8 +1742,13 @@ fn main() {
                     ctx.lyric_words.clear();
                     ctx.active_word_idx = 0;
                     ctx.last_word_idx = 0;
+                    ctx.lyric_adj_pos = 0.0;
+                    ctx.lyric_scroll_x.set(0.0);
+                    ctx.media_lyric_scroll_x.set(0.0);
                     ctx.lyric_anim_prog = 1.0;
                     ctx.media_lyric_anim_prog = 1.0;
+                    ctx.media_lyric_roll = 0.0;
+                    ctx.media_lyric_roll_vel = 0.0;
                     if had_lyric && ctx.expanded && ctx.active_tab == ActiveTab::Media {
                         update_target_size(&mut ctx);
                     }
@@ -1962,6 +1974,7 @@ fn main() {
         }
 
         // 6. Media Interpolation & Smooth 3-Line Rolling Karaoke Lyrics
+        ctx.last_frame_dt = (dt as f32).clamp(0.001, 0.05);
         let is_playing = ctx.cached_media.has_player && ctx.cached_media.playing;
         if is_playing || (ctx.cached_media.has_player && (ctx.media_seek_dragging || recently_seeked)) {
             if is_playing && !ctx.media_seek_dragging {
@@ -1978,6 +1991,7 @@ fn main() {
             let snap = lyrics_mgr.get_lyric_snapshot(
                 &ctx.cached_media.title,
                 &ctx.cached_media.artist,
+                &ctx.cached_media.album,
                 ctx.interp_pos_sec,
                 ctx.cached_media.length_secs as f64,
                 &ctx.app_state.lyric_provider,
@@ -1994,7 +2008,10 @@ fn main() {
                 };
                 ctx.cur_lyric = snap.current_text;
                 ctx.lyric_anim_prog = 0.0;
-                ctx.media_lyric_anim_prog = 0.0;
+                ctx.media_lyric_roll = (ctx.media_lyric_roll + 1.0).min(1.35);
+                ctx.media_lyric_anim_prog = (1.0 - ctx.media_lyric_roll).clamp(0.0, 1.0);
+                ctx.lyric_scroll_x.set(0.0);
+                ctx.media_lyric_scroll_x.set(0.0);
                 if was_empty != ctx.cur_lyric.is_empty()
                     && ctx.expanded
                     && ctx.active_tab == ActiveTab::Media
@@ -2010,14 +2027,13 @@ fn main() {
             ctx.active_word_idx = snap.active_word_idx;
             ctx.word_prog = snap.word_progress;
             ctx.lyric_line_prog = snap.line_progress;
+            ctx.lyric_adj_pos = snap.adj_pos;
             ctx.lyric_provider_badge = snap.provider_badge;
             ctx.lyric_accent_rgb = resolve_accent_palette(&ctx.app_state.accent_color).rgb_f64();
 
+            // Compact notch keeps original crisp slide-in cadence
             if ctx.lyric_anim_prog < 1.0 {
                 ctx.lyric_anim_prog = (ctx.lyric_anim_prog + dt * 5.6).min(1.0);
-            }
-            if ctx.media_lyric_anim_prog < 1.0 {
-                ctx.media_lyric_anim_prog = (ctx.media_lyric_anim_prog + dt * 2.4).min(1.0);
             }
 
             // Dynamic compact notch width breathing smoothly with lyrics
@@ -2040,6 +2056,33 @@ fn main() {
                     update_target_size(&mut ctx);
                 }
             }
+            needs_redraw = true;
+        }
+
+        // Always finish settling lyric roll transitions even if playback pauses mid-slide
+        if ctx.lyric_anim_prog < 1.0 && !is_playing {
+            ctx.lyric_anim_prog = (ctx.lyric_anim_prog + dt * 5.6).min(1.0);
+            needs_redraw = true;
+        }
+        if ctx.media_lyric_roll.abs() > 0.0012 || ctx.media_lyric_roll_vel.abs() > 0.005 {
+            let substeps = ((dt / 0.008).ceil() as usize).clamp(1, 4);
+            let h = dt / substeps as f64;
+            const OMEGA: f64 = 11.5;
+            for _ in 0..substeps {
+                let acc = -(OMEGA * OMEGA) * ctx.media_lyric_roll - 2.0 * OMEGA * ctx.media_lyric_roll_vel;
+                ctx.media_lyric_roll_vel += acc * h;
+                ctx.media_lyric_roll += ctx.media_lyric_roll_vel * h;
+            }
+            if ctx.media_lyric_roll.abs() <= 0.0012 && ctx.media_lyric_roll_vel.abs() <= 0.005 {
+                ctx.media_lyric_roll = 0.0;
+                ctx.media_lyric_roll_vel = 0.0;
+            }
+            ctx.media_lyric_anim_prog = (1.0 - ctx.media_lyric_roll).clamp(0.0, 1.0);
+            needs_redraw = true;
+        } else if ctx.media_lyric_anim_prog < 1.0 {
+            ctx.media_lyric_roll = 0.0;
+            ctx.media_lyric_roll_vel = 0.0;
+            ctx.media_lyric_anim_prog = 1.0;
             needs_redraw = true;
         }
 
@@ -2343,6 +2386,8 @@ fn main() {
         } else if is_playing {
             if ctx.expanded && ctx.active_tab != ActiveTab::Media {
                 30
+            } else if !ctx.cur_lyric.is_empty() {
+                monitor_hz.clamp(60, 120)
             } else {
                 monitor_hz.clamp(60, 60)
             }

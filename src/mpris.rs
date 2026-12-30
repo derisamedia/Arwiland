@@ -56,6 +56,7 @@ pub struct MediaStatus {
     pub player_name: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub art_path: Option<String>,
     pub art_image: Option<Arc<AlbumArt>>,
     pub playing: bool,
@@ -75,6 +76,7 @@ impl Default for MediaStatus {
             player_name: String::new(),
             title: String::new(),
             artist: String::new(),
+            album: String::new(),
             art_path: None,
             art_image: None,
             playing: false,
@@ -436,6 +438,7 @@ pub fn query_media_status() -> MediaStatus {
 
                 let mut title = None;
                 let mut artist = None;
+                let mut album = None;
                 let mut art_url = None;
                 let mut len_us: u64 = 0;
                 let mut track_id = None;
@@ -456,6 +459,7 @@ pub fn query_media_status() -> MediaStatus {
                                 match key.as_str() {
                                     "xesam:title" => title = value_as_string(v),
                                     "xesam:artist" => artist = value_as_string(v),
+                                    "xesam:album" => album = value_as_string(v),
                                     "mpris:artUrl" => art_url = value_as_string(v),
                                     "mpris:length" => {
                                         len_us = value_as_i64(v).unwrap_or(0).max(0) as u64;
@@ -470,6 +474,7 @@ pub fn query_media_status() -> MediaStatus {
 
                 let title = title.unwrap_or_else(|| "Media Aktif".to_string());
                 let artist = artist.unwrap_or_else(|| player_name.clone());
+                let album = album.unwrap_or_default();
                 let art_path = art_url.and_then(|u| {
                     let trimmed = u.trim();
                     if let Some(stripped) = trimmed.strip_prefix("file://") {
@@ -496,6 +501,7 @@ pub fn query_media_status() -> MediaStatus {
                     player_name,
                     title,
                     artist,
+                    album,
                     art_path,
                     art_image: None,
                     playing,
@@ -532,10 +538,11 @@ pub fn query_media_status() -> MediaStatus {
                     if pState is "playing" or pState is "paused" then
                         set tName to name of current track
                         set tArtist to artist of current track
+                        set tAlbum to album of current track
                         set tPos to player position
                         set tDur to (duration of current track) / 1000
                         set tArt to artwork url of current track
-                        return "Spotify|" & pState & "|" & tName & "|" & tArtist & "|" & (tPos as string) & "|" & (tDur as string) & "|" & tArt
+                        return "Spotify|" & pState & "|" & tName & "|" & tArtist & "|" & (tPos as string) & "|" & (tDur as string) & "|" & tArt & "|" & tAlbum
                     end if
                 end tell
             end if
@@ -560,6 +567,7 @@ pub fn query_media_status() -> MediaStatus {
                     player_name: parts[0].to_string(),
                     title: parts[2].to_string(),
                     artist: parts[3].to_string(),
+                    album: parts.get(7).map(|s| s.trim().to_string()).unwrap_or_default(),
                     art_path,
                     art_image: None,
                     playing,
@@ -594,7 +602,7 @@ pub fn query_media_status() -> MediaStatus {
                 .filter(|&r| r.is_finite() && r > 0.05 && r <= 4.0)
                 .unwrap_or(1.0);
 
-            let (title, artist, art_image) = sess
+            let (title, artist, album, art_image) = sess
                 .TryGetMediaPropertiesAsync()
                 .ok()
                 .and_then(|op| op.get().ok())
@@ -605,6 +613,10 @@ pub fn query_media_status() -> MediaStatus {
                         .unwrap_or_default();
                     let a = props
                         .Artist()
+                        .map(|s| s.to_string_lossy().trim().to_string())
+                        .unwrap_or_default();
+                    let al = props
+                        .AlbumTitle()
                         .map(|s| s.to_string_lossy().trim().to_string())
                         .unwrap_or_default();
                     let final_t = if t.is_empty() {
@@ -619,9 +631,9 @@ pub fn query_media_status() -> MediaStatus {
                     };
                     let tkey = format!("{}||{}||{}", aumid, final_t, final_a);
                     let thumb = win_cached_thumbnail_art(&tkey, &props);
-                    (final_t, final_a, thumb)
+                    (final_t, final_a, al, thumb)
                 })
-                .unwrap_or_else(|| ("Media Aktif".to_string(), player_name.clone(), None));
+                .unwrap_or_else(|| ("Media Aktif".to_string(), player_name.clone(), String::new(), None));
 
             const UNIX_EPOCH_FILETIME_TICKS: i64 = 116_444_736_000_000_000;
             let (pos_f64, len_secs, timeline_live) = sess
@@ -667,6 +679,7 @@ pub fn query_media_status() -> MediaStatus {
                 player_name,
                 title,
                 artist,
+                album,
                 art_path: None,
                 art_image,
                 playing,
@@ -686,6 +699,7 @@ pub fn query_media_status() -> MediaStatus {
         player_name: "Tidak ada pemutar".to_string(),
         title: "Tidak ada media diputar".to_string(),
         artist: "Putar musik di Spotify, Chrome, atau VLC".to_string(),
+        album: String::new(),
         art_path: None,
         art_image: None,
         playing: false,
